@@ -146,7 +146,7 @@ export function CleanupView({
     }
   };
 
-  // Exclusão manual (com backup) do arquivo/pasta de um item de revisão. Mesmo código do servidor: EXCLUIR-<chave>.
+  // Exclusão manual (só com registro, sem cópia no computador) do arquivo/pasta de um item de revisão. Mesmo código do servidor: EXCLUIR-<chave>.
   const deleteCodeFor = (item) => `EXCLUIR-${String(item?.key || '').slice(0, 6).toUpperCase()}`;
 
   const handleConfirmDelete = async () => {
@@ -155,7 +155,7 @@ export function CleanupView({
     setDeleteError('');
     try {
       const res = await api.manualReview.remove(deleteTarget.key, deleteCode.trim());
-      setToastMessage({ type: 'success', text: `${res.kind === 'pasta' ? 'Pasta' : 'Arquivo'} ${res.path} apagado(a). Backup em ${res.backup}/.` });
+      setToastMessage({ type: 'success', text: `${res.kind === 'pasta' ? 'Pasta' : 'Arquivo'} ${res.path} apagado(a). Registro em ${res.registro}.` });
       setDeleteTarget(null);
       setDeleteCode('');
       if (onReloadPlan) onReloadPlan();
@@ -196,7 +196,7 @@ export function CleanupView({
     loadBackups();
     setToastMessage({
       type: failed.length ? 'error' : 'success',
-      text: `Excluir todos: ${removed} apagado(s) com backup${gone ? `, ${gone} já não existia(m)` : ''}${failed.length ? `, ${failed.length} falha(s)` : ''}.`,
+      text: `Excluir todos: ${removed} apagado(s)${gone ? `, ${gone} já não existia(m)` : ''}${failed.length ? `, ${failed.length} falha(s)` : ''}.`,
     });
   };
 
@@ -234,8 +234,7 @@ export function CleanupView({
                 <span><span className="text-outline">Motivo: </span>{info.title}</span>
               </div>
               <p className="font-sans text-xs text-on-surface-variant">
-                {info.isDirectory ? 'A pasta inteira é baixada' : 'O arquivo é baixado'} para <code>.monitor-data/backups/</code> antes de ser apagado
-                {info.isDirectory ? ' (a contagem de arquivos do backup é conferida; se não bater, nada é apagado)' : ''}.
+                {info.isDirectory ? 'A pasta inteira é apagada' : 'O arquivo é apagado'} sem cópia no computador (o antivírus acusaria o malware). Fica só o registro do caminho, do tamanho e do SHA-256 em <code>.monitor-data/backups/</code>.
                 A exclusão fica registrada no relatório do dia. Para confirmar, digite <code className="text-error font-semibold">{expected}</code>.
               </p>
               <input
@@ -262,7 +261,7 @@ export function CleanupView({
                   onClick={handleConfirmDelete}
                   className="px-3 py-1.5 rounded-lg font-headline text-xs font-semibold bg-error text-on-error disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  {deleting ? 'Apagando (com backup)...' : `Excluir ${info.isDirectory ? 'pasta' : 'arquivo'}`}
+                  {deleting ? 'Apagando...' : `Excluir ${info.isDirectory ? 'pasta' : 'arquivo'}`}
                 </button>
               </div>
             </div>
@@ -282,7 +281,7 @@ export function CleanupView({
             </div>
             {bulkResult ? (
               <div className="flex flex-col gap-2 font-mono text-xs">
-                <span className="text-secondary">{bulkResult.removed} de {bulkResult.total} apagado(s), com backup em .monitor-data/backups/.</span>
+                <span className="text-secondary">{bulkResult.removed} de {bulkResult.total} apagado(s); registro em .monitor-data/backups/ (sem cópia no computador).</span>
                 {bulkResult.gone > 0 && <span className="text-on-surface-variant">{bulkResult.gone} já não existia(m) no servidor (marcados como revisados).</span>}
                 {bulkResult.failed.length > 0 && (
                   <div className="flex flex-col gap-1">
@@ -306,8 +305,8 @@ export function CleanupView({
                   ))}
                 </div>
                 <p className="font-sans text-xs text-on-surface-variant">
-                  {bulkItems.length} item(ns) pendente(s) com arquivo ou pasta. Cada um é baixado para <code>.monitor-data/backups/</code> antes
-                  de ser apagado e registrado no relatório do dia. Um item que falhar não impede os outros. Itens já marcados como
+                  {bulkItems.length} item(ns) pendente(s) com arquivo ou pasta. Cada um é apagado sem cópia no computador (fica só o registro em <code>.monitor-data/backups/</code>)
+                  e entra no relatório do dia. Um item que falhar não impede os outros. Itens já marcados como
                   revisados ficam de fora. Para confirmar, digite <code className="text-error font-semibold">{bulkExpected}</code>.
                 </p>
                 <input
@@ -320,7 +319,7 @@ export function CleanupView({
                   className="w-full px-3.5 py-2 bg-surface-container-lowest border border-outline-variant/40 rounded-lg text-xs font-mono text-on-surface outline-none focus:border-error"
                 />
                 {bulkProgress && (
-                  <p className="font-mono text-xs text-amber-300">Apagando (com backup)... {bulkProgress.done} de {bulkProgress.total}</p>
+                  <p className="font-mono text-xs text-amber-300">Apagando... {bulkProgress.done} de {bulkProgress.total}</p>
                 )}
                 {bulkError && <p className="font-mono text-xs text-error">{bulkError}</p>}
               </>
@@ -738,7 +737,7 @@ export function CleanupView({
                         </div>
                       )}
                       <span className="text-outline text-[10px]">
-                        Backup em .monitor-data/backups/
+                        Registro em .monitor-data/backups/
                       </span>
                     </div>
                   </div>
@@ -867,7 +866,7 @@ export function CleanupView({
                           {item.reviewed
                             ? item.reviewedNotes || 'Item marcado como revisado no painel.'
                             : info.path
-                            ? 'Confira o arquivo antes: apague (com backup) ou marque como revisado para manter.'
+                            ? 'Confira o arquivo antes: apague ou marque como revisado para manter.'
                             : 'Não é um arquivo: resolva no site/servidor e depois marque como revisado.'}
                         </span>
 

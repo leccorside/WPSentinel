@@ -450,7 +450,7 @@ qualquer outro login do WordPress, sem revisão manual. O conteúdo do excluído
 permitido e os usuários vão para o backup. Se nenhum login da lista existir no banco, nada é excluído.
 
 Na Central de Limpeza do painel, cada item de revisão manual mostra o motivo real, o nome e o caminho do arquivo
-ou pasta. Quando o item aponta para um arquivo ou pasta, há o botão **Excluir**: o painel faz o backup, apaga e
+ou pasta. Quando o item aponta para um arquivo ou pasta, há o botão **Excluir**: o painel apaga e
 registra no relatório do dia, depois que o operador digita o código `EXCLUIR-<código>` mostrado na tela. Só aceita
 caminhos que estão num item do último plano, recusa o `wp-config.php` e outros arquivos centrais, e não roda
 durante uma varredura ou limpeza. O botão **Excluir todos**, no cabeçalho da revisão manual, faz o mesmo com todos os
@@ -458,10 +458,17 @@ itens pendentes que têm arquivo ou pasta, com um código só (`EXCLUIR-TODOS-<i
 em lotes, com o progresso na tela. Um item que falha não para os outros, e o resumo no fim lista o que não foi
 apagado. Itens já marcados como revisados ficam de fora.
 
+**O que é apagado do site não é copiado para o computador.** O conteúdo é malware, e o antivírus da máquina acusaria
+e poria a cópia em quarentena. Isso vale para os arquivos e pastas apagados pela limpeza, pela exclusão manual e
+pelo "Excluir todos", e para o original infectado trocado pela cópia oficial do núcleo ou do tema. No lugar da cópia
+fica o registro `.monitor-data/backups/<plano>-<site>-removidos.json`, com caminho, motivo, tamanho e SHA-256
+(calculado em memória) de cada arquivo; para pasta, a lista dos arquivos. O que foi apagado não pode ser restaurado
+a partir do computador. Continuam com backup local os `.htaccess` regravados, o `wp-config.php` e os dados do banco.
+
 **Pastas do kit** (`src/kit-dirs.mjs`). O kit cria pastas próprias e espalha o `.htaccess` dele por pastas
 legítimas. O plano lê os `.htaccess` do inventário da última varredura, confere um a um e separa os dois casos:
 
-- **a pasta sai inteira** (com backup) quando é uma pasta desconhecida na raiz do site sem outro WordPress dentro
+- **a pasta sai inteira** quando é uma pasta desconhecida na raiz do site sem outro WordPress dentro
   (ex.: `br`, `images`, `.tmb`), uma pasta dentro de `.well-known/acme-challenge`, uma pasta de `wp-admin` ou
   `wp-includes` que não existe no pacote oficial da versão instalada (apagada a partir da primeira pasta fora do
   pacote), uma pasta "eco" (mesmo nome da pasta-mãe, como `images/images` e `js/js`) ou o início de uma cadeia
@@ -471,8 +478,7 @@ legítimas. O plano lê os `.htaccess` do inventário da última varredura, conf
   dele, raiz de cada plugin e tema, `uploads/AAAA` e `uploads/AAAA/MM`, `cgi-bin` e `.well-known`.
 
 Na execução, cada pasta é conferida de novo (o `.htaccess` do kit tem de continuar lá, e uma pasta protegida é
-recusada) e sai mesmo com o backup incompleto, porque o antivírus da máquina costuma pôr os webshells em quarentena
-durante o download. Os arquivos que faltarem vão para a revisão manual. O `.htaccess` de uploads que for o do kit é
+recusada). A lista dos arquivos dela vai para o registro de removidos. O `.htaccess` de uploads que for o do kit é
 trocado inteiro pelo padrão. Ações e itens de revisão que apontam para dentro de uma pasta do kit saem do plano.
 
 **Escopo por site.** Ao disparar varredura, varredura com hash completo ou plano de limpeza pelo painel, dá para

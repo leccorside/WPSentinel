@@ -1021,11 +1021,9 @@ async function executeFileActions(actions, completed, failures) {
           const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)) : null;
           if (current !== null && current.equals(content)) continue;
           const originalMode = current === null ? null : (await sftp.stat(remotePath)).mode & 0o777;
-          if (current !== null) {
-            const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-            await fs.mkdir(path.dirname(local), { recursive: true });
-            await fs.writeFile(local, current);
-          }
+          // O original (infectado) não vai para o disco: só o registro (recordRemoved). Fica em memória para a
+          // reversão abaixo, se a cópia oficial derrubar o site.
+          if (current !== null) await recordRemoved(site, [{ path: action.path, acao: action.type, tamanho: current.length, sha256: sha256(current), motivo: action.reason }]);
           const checkUrl = `${site.url}/`;
           const before = await urlStatus(checkUrl);
           if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, 0o644);
@@ -1124,9 +1122,7 @@ async function executeFileActions(actions, completed, failures) {
         if (action.type === 'delete_directory') {
           if (!REMOVABLE_DIRECTORY.test(action.path)) throw new Error(`Pasta fora de wp-content/plugins|themes recusada: ${action.path}`);
           if (await sftp.exists(remotePath) !== 'd') continue;
-          // Plugin da lista proibida (MALICIOUS_PLUGIN) sai mesmo com backup incompleto (ver removeDirectoryWithBackup).
-          const forced = MALICIOUS_PLUGIN.test(pluginSlugOf(action.path) ?? '');
-          await removeDirectoryWithBackup(sftp, site, action, remotePath, { forced, label: 'plugin proibido' });
+          await removeDirectory(sftp, site, action, remotePath);
           completed.push(action);
           continue;
         }
@@ -1139,15 +1135,15 @@ async function executeFileActions(actions, completed, failures) {
           if (await sftp.exists(htaccess) !== '-' || !isKitHtaccess(normalizeBuffer(await sftp.get(htaccess)).toString('latin1'))) {
             throw new Error(`O .htaccess do kit não está mais em ${action.path}; a pasta não foi apagada`);
           }
-          await removeDirectoryWithBackup(sftp, site, action, remotePath, { forced: true, label: 'pasta do kit' });
+          await removeDirectory(sftp, site, action, remotePath);
           completed.push(action);
           continue;
         }
         if (action.type === 'delete_kit_htaccess') {
-          // Um .htaccess do kit por pasta legítima. Cada um é conferido de novo (só sai se ainda for o do kit) e vai para
-          // o backup antes de ser apagado. Os que falharem fazem a ação falhar no fim, sem parar os outros.
+          // Um .htaccess do kit por pasta legítima. Cada um é conferido de novo (só sai se ainda for o do kit) e entra no
+          // registro de removidos. Os que falharem fazem a ação falhar no fim, sem parar os outros.
           const errors = [];
-          let removed = 0;
+          const removed = [];
           for (const rel of action.paths) {
             try {
               if (!isSafeRemoteRelativePath(rel) || !rel.endsWith('.htaccess') || MANAGED_HTACCESS.has(rel)) throw new Error('caminho recusado');
@@ -1155,26 +1151,23 @@ async function executeFileActions(actions, completed, failures) {
               if (await sftp.exists(remote) !== '-') continue;
               const body = normalizeBuffer(await sftp.get(remote));
               if (!isKitHtaccess(body.toString('latin1'))) continue;
-              const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...rel.split('/'));
-              await fs.mkdir(path.dirname(local), { recursive: true });
-              await fs.writeFile(local, body);
               await sftp.delete(remote, false);
-              removed += 1;
+              removed.push({ path: rel, acao: action.type, tamanho: body.length, sha256: sha256(body), motivo: '.htaccess do kit' });
             } catch (error) {
               errors.push(`${rel}: ${error.message}`);
             }
           }
-          console.log(`.htaccess do kit removidos: ${site.name} — ${removed} de ${action.paths.length}`);
+          await recordRemoved(site, removed);
+          console.log(`.htaccess do kit removidos: ${site.name} — ${removed.length} de ${action.paths.length}`);
           if (errors.length) throw new Error(`${errors.length} .htaccess do kit não removido(s): ${errors.slice(0, 5).join('; ')}${errors.length > 5 ? '…' : ''}`);
           completed.push(action);
           continue;
         }
         if (await sftp.exists(remotePath)) {
-          // Backup do arquivo antes de apagar: .monitor-data/backups/<plano>-<site>-arquivos/<caminho>.
-          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-          await fs.mkdir(path.dirname(local), { recursive: true });
-          await fs.writeFile(local, normalizeBuffer(await sftp.get(remotePath)));
+          // Sem cópia no computador (recordRemoved): só caminho, tamanho e SHA-256, calculados em memória.
+          const body = normalizeBuffer(await sftp.get(remotePath));
           await sftp.delete(remotePath, false);
+          await recordRemoved(site, [{ path: action.path, acao: action.type, tamanho: body.length, sha256: sha256(body), motivo: action.reason }]);
           completed.push(action);
           console.log(`Removido: ${site.name}/${action.path}`);
         }
@@ -1351,6 +1344,21 @@ async function removeHiddenLinks(connection, prefix, site, action) {
   await connection.query(`DELETE FROM \`${prefix}postmeta\` WHERE post_id IN (?) AND meta_key = '_elementor_element_cache'`, [ids]);
 }
 
+// Arquivos apagados do site (ou trocados pela cópia oficial) não são copiados para o computador: o conteúdo é malware e
+// o antivírus da máquina acusa e põe em quarentena (pedido do responsável em 10/12/2026). Fica só o registro em
+// .monitor-data/backups/<plano>-<site>-removidos.json: caminho, tamanho, SHA-256 (calculado em memória) e o motivo.
+async function recordRemoved(site, entries) {
+  if (!entries.length) return;
+  await fs.mkdir(BACKUP_DIR, { recursive: true });
+  const file = path.join(BACKUP_DIR, `${plan.id}-${site.key}-removidos.json`);
+  const current = JSON.parse(await fs.readFile(file, 'utf8').catch(() => '[]'));
+  const at = new Date().toISOString();
+  current.push(...entries.map((entry) => ({ ...entry, em: at })));
+  await writeFileAtomic(file, `${JSON.stringify(current, null, 1)}\n`);
+}
+
+const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest('hex');
+
 async function writeBackup(site, kind, data) {
   await fs.mkdir(BACKUP_DIR, { recursive: true });
   const file = path.join(BACKUP_DIR, `${plan.id}-${site.key}-${kind}.json`);
@@ -1523,55 +1531,27 @@ function uniqueActions(actions) {
   });
 }
 
-// Arquivos comuns numa pasta remota, recursivamente (links e especiais não entram: o backup não os copia, então
-// uma pasta com eles nunca passa na conferência e não é apagada).
-// Backup da pasta inteira, conferido arquivo a arquivo, e só então a remoção. Com forced, a pasta sai mesmo com o
-// backup incompleto: o antivírus da máquina costuma pôr em quarentena os webshells assim que são baixados (visto no
-// wp-file-manager do vilavet em 10/12/2026), e aí o backup nunca fica completo. Os arquivos que faltam vão para o log e
-// para a revisão manual.
-async function removeDirectoryWithBackup(sftp, site, action, remotePath, { forced, label }) {
-  const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-  const remoteList = await listRemoteFiles(sftp, remotePath);
-  await fs.mkdir(local, { recursive: true });
-  try {
-    await sftp.downloadDir(remotePath, local);
-  } catch (error) {
-    if (!forced) throw error;
-    console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
-  }
-  const localSet = new Set(await listLocalFiles(local));
-  const missing = remoteList.filter((rel) => !localSet.has(rel));
-  if (missing.length && !forced) {
-    throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
-  }
-  if (missing.length) {
-    console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
-    plan.manualReview.push({
-      severity: 'high', site: site.key,
-      message: `${action.path} apagado (${label}) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
-      details: { pasta: action.path, missing },
-    });
-  }
+// Pasta apagada sem cópia no computador (recordRemoved): só a lista dos arquivos com o tamanho de cada um. O conteúdo
+// é malware e o antivírus da máquina acusaria e poria em quarentena (pedido do responsável em 10/12/2026).
+async function removeDirectory(sftp, site, action, remotePath) {
+  const files = await listRemoteFiles(sftp, remotePath);
   await sftp.rmdir(remotePath, true);
-  console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
+  await recordRemoved(site, [{
+    path: action.path, acao: action.type, motivo: action.reason, pasta: true, arquivos: files.length,
+    tamanho: files.reduce((sum, file) => sum + file.size, 0), lista: files.map((file) => `${file.rel} (${file.size} B)`),
+  }]);
+  console.log(`Pasta removida: ${site.name}/${action.path} (${files.length} arquivo(s), registrados em ${plan.id}-${site.key}-removidos.json)`);
 }
 
-// Caminhos relativos (com "/") dos arquivos de uma pasta remota, recursivo.
+// Arquivos de uma pasta remota, recursivo: caminho relativo (com "/") e tamanho.
 async function listRemoteFiles(sftp, dir, prefix = '') {
   const files = [];
   for (const entry of await sftp.list(dir)) {
     const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
     if (entry.type === 'd') files.push(...await listRemoteFiles(sftp, `${dir}/${entry.name}`, rel));
-    else if (entry.type === '-') files.push(rel);
+    else if (entry.type === '-') files.push({ rel, size: entry.size });
   }
   return files;
-}
-
-// Mesma lista para a cópia local do backup.
-async function listLocalFiles(dir) {
-  return (await fs.readdir(dir, { withFileTypes: true, recursive: true }))
-    .filter((entry) => entry.isFile())
-    .map((entry) => path.relative(dir, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join('/'));
 }
 
 function isSafeRemoteRelativePath(value) {

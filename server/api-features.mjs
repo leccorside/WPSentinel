@@ -277,7 +277,7 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     res.json({ ok: true, key, reviewed: Boolean(reviewed) });
   }));
 
-  // Apaga (com backup) o arquivo ou pasta de um item de revisão manual. Só caminhos que estão num item do último
+  // Apaga (sem cópia no computador, só com registro) o arquivo ou pasta de um item de revisão manual. Só caminhos que estão num item do último
   // plano; exige o código EXCLUIR-<chave> e nenhum trabalho/ciclo do monitor em andamento.
   router.post('/manual-review/delete', route(async (req, res) => {
     const { key, confirmation } = req.body || {};
@@ -306,7 +306,7 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     res.json({ ok: true, key, ...result });
   }));
 
-  // "Excluir todos": apaga (com backup, um por um) os arquivos/pastas dos itens de revisão manual indicados. O painel
+  // "Excluir todos": apaga (um por um, só com registro) os arquivos/pastas dos itens de revisão manual indicados. O painel
   // manda os itens em lotes (keys) para mostrar o progresso e não esbarrar no limite de 5 min por requisição do Node.
   // Mesmas travas da exclusão individual, com um código só: EXCLUIR-TODOS-<início do ID do plano>. Uma falha não para
   // os outros itens; cada resultado volta na resposta.
@@ -353,7 +353,7 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     const reviewedMap = await readReviewedMap();
     const now = new Date().toISOString();
     for (const r of results) {
-      if (r.ok) reviewedMap[r.key] = { reviewedAt: now, notes: `${r.kind} apagado(a) pelo painel ("Excluir todos"); backup em ${r.backup}` };
+      if (r.ok) reviewedMap[r.key] = { reviewedAt: now, notes: `${r.kind} apagado(a) pelo painel ("Excluir todos"); registro em ${r.registro}` };
       else if (r.gone) reviewedMap[r.key] = { reviewedAt: now, notes: 'Já não existia no servidor ("Excluir todos")' };
     }
     await fs.writeFile(reviewedFile, `${JSON.stringify(reviewedMap, null, 2)}\n`, 'utf8');
