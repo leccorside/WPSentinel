@@ -20,7 +20,7 @@ import { KIT_HTACCESS_MAX_BYTES, isKitHtaccess, topDirs } from './kit-dirs.mjs';
 import { compareCore, coreChecksums, isCorePath, md5 as coreMd5, readCoreVersion } from './core.mjs';
 import { createAlertWriter } from './alert-log.mjs';
 import { appendSection, bullet, dateBR, number, timeBR } from './report.mjs';
-import { selectSites, siteArg } from './scope.mjs';
+import { lastCleanupFinder, selectSites, siteArg } from './scope.mjs';
 import {
   READ_ONLY_MODE, ROOT_HTACCESS, WP_CONFIG, WP_CONTENT_HTACCESS,
   checkRootHtaccess, checkWpConfig, checkWpContentHtaccess, formatMode, isReadOnly, loadHtaccessTemplate,
@@ -53,6 +53,13 @@ const MAX_DOWNLOAD_BYTES = Math.max(1024, Number(process.env.MAX_DOWNLOAD_BYTES 
 // --reset-baseline, que recria a baseline inteira e apagaria a dos outros sites.
 const SITE_KEY = siteArg();
 if (SITE_KEY && RESET_BASELINE) throw new Error('--reset-baseline não aceita --site: a baseline é refeita para todos os sites.');
+// --save-clean-baseline --site=<chave>: depois de uma limpeza, varre o site e grava o estado dele como padrão limpo
+// (só a entrada dele no trusted-baseline.json; os outros sites ficam como estão). Recusa se o site tiver alerta
+// crítico pendente depois da varredura, a não ser com --force.
+const SAVE_CLEAN_BASELINE = process.argv.includes('--save-clean-baseline');
+const FORCE = process.argv.includes('--force');
+if (SAVE_CLEAN_BASELINE && (!SITE_KEY || RESET_BASELINE || !ONCE)) throw new Error('--save-clean-baseline exige --site=<chave> e --once, sem --reset-baseline.');
+let cleanBaselineRefused = false;
 const sites = selectSites(loadSites(), SITE_KEY);
 // Sem o modelo do .htaccess a conferência da raiz não funciona: falha logo no início, não no meio do ciclo.
 loadHtaccessTemplate();
@@ -118,7 +125,7 @@ do {
   }
 
   if (ONCE) {
-    process.exitCode = result.critical ? 2 : result.high ? 1 : 0;
+    process.exitCode = cleanBaselineRefused ? 3 : result.critical ? 2 : result.high ? 1 : 0;
     break;
   }
 
@@ -450,6 +457,7 @@ async function runCycle() {
       console.log(`Baseline redefinida para ${sites.map((s) => s.key).join(', ')} (ciclo ${cycle}).`);
     }
   }
+  if (SAVE_CLEAN_BASELINE) await saveCleanBaseline(sites[0]);
   return totals;
 }
 
@@ -977,6 +985,40 @@ async function trustCoreChanges(siteKey, currentFiles, changed, removed) {
 // Põe o alerta na fila do gravador (lotes com trava entre processos, src/alert-log.mjs) sem esperar a gravação: numa
 // rajada (23/11/2026: ~6.400 alertas de uma atualização de plugins) esperar cada linha pegaria a trava milhares de
 // vezes. O fim de cada ciclo espera tudo ser gravado (alertWriter.drain). Falha de gravação vira aviso no console.
+// Padrão limpo de um site (botão do card na Visão Geral, depois da limpeza). A varredura acabou de rodar: se ela
+// falhou, ou se sobrou alerta crítico pendente do site (o desta varredura ou um anterior que a limpeza não resolveu),
+// o estado não é gravado como confiável, a não ser com --force. O evento baseline_reset com details.sites = [site]
+// encerra os alertas pendentes dele (src/scope.mjs), como a redefinição global faz para todos.
+async function saveCleanBaseline(site) {
+  const refuse = (reason) => {
+    cleanBaselineRefused = true;
+    console.warn(`Padrão limpo NÃO salvo para ${site.name}: ${reason}`);
+  };
+  if (cycleSites.get(site.key)?.error || !state.sites?.[site.key]) return refuse('a varredura do site falhou.');
+  await alertWriter.drain();
+  let lines = [];
+  try { lines = (await fs.readFile(ALERT_FILE, 'utf8')).split(/\r?\n/).filter(Boolean); } catch {}
+  const alerts = lines.map((line) => { try { return JSON.parse(line); } catch { return {}; } });
+  const resolvedAt = lastCleanupFinder(alerts)(site.key);
+  const critical = alerts.filter((a, index) => index > resolvedAt && a.site === site.key && a.severity === 'critical');
+  if (critical.length && !FORCE) {
+    const reasons = [...new Set(critical.map((a) => a.message))];
+    return refuse(`${critical.length} alerta(s) crítico(s) pendente(s): ${reasons.slice(0, 8).join('; ')}. Gere e execute um plano de limpeza, ou salve mesmo assim pelo painel.`);
+  }
+  let trusted;
+  try { trusted = JSON.parse(await fs.readFile(BASELINE_FILE, 'utf8')); } catch { trusted = { version: 1, sites: {} }; }
+  const savedAt = new Date().toISOString();
+  trusted.sites ||= {};
+  trusted.sites[site.key] = { ...structuredClone(state.sites[site.key]), trustedAt: savedAt };
+  trusted.updatedAt = savedAt;
+  await writeFileAtomic(BASELINE_FILE, `${JSON.stringify(trusted, null, 2)}\n`);
+  const details = { sites: [site.key], cycle, mode: 'site', files: Object.keys(state.sites[site.key].files || {}).length };
+  if (critical.length) details.forced_critical = critical.length;
+  appendAlertLine({ timestamp: savedAt, severity: 'info', site: site.key, message: 'baseline_reset', details });
+  await alertWriter.drain();
+  console.log(`Padrão limpo salvo para ${site.name}: ${details.files} arquivos${critical.length ? ` (salvo mesmo com ${critical.length} alerta(s) crítico(s))` : ''}.`);
+}
+
 function appendAlertLine(event) {
   alertWriter.append(event).catch((error) => console.warn(`Alerta não gravado no alerts.jsonl: ${error.message}`));
 }

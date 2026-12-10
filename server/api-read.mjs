@@ -32,8 +32,27 @@ export function createReadRouter({ paths, getRuntime = () => ({ monitor: { state
   router.get('/overview', route(async (req, res) => {
     const env = readEnvFile() || {};
     const [{ value: state }, { value: baseline }, { alerts, lastCleanupOf }] = await Promise.all([readState(dataDir), readBaseline(dataDir), readAlerts(dataDir)]);
-    const summaries = sites(env).map((site) => summarizeSite(site, state?.sites?.[site.key], baseline?.sites?.[site.key]));
     const pending = alerts.filter((alert) => isPendingAlert(alert, lastCleanupOf));
+    // Por site: última limpeza que o cobriu (o card oferece salvar o padrão limpo quando ela é mais nova que o padrão)
+    // e os alertas pendentes dele.
+    const lastCleanupAt = new Map();
+    for (const event of alerts) {
+      if (event.message !== 'cleanup_completed') continue;
+      const keys = Array.isArray(event.details?.sites) ? event.details.sites : sites(env).map((s) => s.key);
+      for (const key of keys) lastCleanupAt.set(key, event.timestamp);
+    }
+    const summaries = sites(env).map((site) => {
+      const own = pending.filter((alert) => alert.site === site.key);
+      return {
+        ...summarizeSite(site, state?.sites?.[site.key], baseline?.sites?.[site.key], baseline?.trustedAt),
+        lastCleanupAt: lastCleanupAt.get(site.key) || null,
+        pending: {
+          critical: own.filter((a) => a.severity === 'critical').length,
+          high: own.filter((a) => a.severity === 'high').length,
+          malwareMarkers: own.filter((a) => /Marcador/i.test(a.message)).length,
+        },
+      };
+    });
     const interval = Math.max(30, Number(env.INTERVAL_SECONDS || 300));
     const fullHashEvery = Math.max(1, Number(env.FULL_HASH_EVERY || 24));
     const cycle = Number(state?.cycle || 0);

@@ -205,7 +205,7 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     ]);
 
     const summaries = sites.map((site) =>
-      summarizeSite(site, state?.sites?.[site.key], baseline?.sites?.[site.key]),
+      summarizeSite(site, state?.sites?.[site.key], baseline?.sites?.[site.key], baseline?.trustedAt),
     );
 
     const markdown = generateExecutiveMarkdown({

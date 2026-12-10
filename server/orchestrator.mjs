@@ -30,6 +30,20 @@ export const JOB_SPECS = {
     // A baseline é refeita para todos os sites; por site apagaria a dos outros.
     allSitesOnly: true,
   },
+  // Botão do card do site depois da limpeza: varre o site e grava o estado dele como padrão limpo. O monitor sai com
+  // 3 quando recusa (alerta crítico pendente); 1 (só alertas altos) conta como concluído.
+  save_clean_baseline: {
+    label: 'Salvar padrão limpo',
+    args: ['src/monitor.mjs', '--once', '--save-clean-baseline'],
+    siteOnly: true,
+    okCodes: [0, 1],
+  },
+  save_clean_baseline_force: {
+    label: 'Salvar padrão limpo (mesmo com alerta crítico)',
+    args: ['src/monitor.mjs', '--once', '--save-clean-baseline', '--force'],
+    siteOnly: true,
+    okCodes: [0, 1, 2],
+  },
 };
 
 export function createOrchestrator({ rootDir, onNotification = null }) {
@@ -309,6 +323,9 @@ export function createOrchestrator({ rootDir, onNotification = null }) {
     if (site && spec.allSitesOnly) {
       throw httpError(400, `${spec.label} só pode ser feita para todos os sites.`);
     }
+    if (!site && spec.siteOnly) {
+      throw httpError(400, `${spec.label} é feito um site por vez: escolha o site.`);
+    }
     if (site && !/^[a-z0-9_-]+$/.test(site)) {
       throw httpError(400, `Site inválido: ${site}`);
     }
@@ -408,7 +425,7 @@ export function createOrchestrator({ rootDir, onNotification = null }) {
       } else if (job.status !== 'cancelled') {
         // A varredura sai com 1 (alertas altos) ou 2 (críticos) quando termina normalmente com achados: não é falha.
         const scanWithAlerts = (job.type === 'scan' || job.type === 'scan_full') && (code === 1 || code === 2);
-        job.status = code === 0 || scanWithAlerts ? 'completed' : 'failed';
+        job.status = code === 0 || scanWithAlerts || spec.okCodes?.includes(code) ? 'completed' : 'failed';
         job.alerts = scanWithAlerts ? (code === 2 ? 'critical' : 'high') : null;
       }
 
@@ -432,7 +449,9 @@ export function createOrchestrator({ rootDir, onNotification = null }) {
         notify({
           type: 'job_failed',
           title: 'Falha no Trabalho',
-          message: `${job.label} falhou (código de saída ${code}).`,
+          message: job.type === 'save_clean_baseline' && code === 3
+            ? `${job.label}: não salvo, o site ainda tem alerta crítico pendente (motivo no terminal).`
+            : `${job.label} falhou (código de saída ${code}).`,
           severity: 'high',
           site: 'sistema',
           details: { type: job.type, exitCode: code },

@@ -11,7 +11,12 @@ export function OverviewView({
   onOpenCleanup,
   statusData,
   onTriggerMonitor,
+  onSaveCleanBaseline,
 }) {
+  // Confirmação de "Salvar como padrão limpo" (site do card) e a opção de salvar mesmo com alerta crítico.
+  const [cleanBaselineSite, setCleanBaselineSite] = useState(null);
+  const [forceCleanBaseline, setForceCleanBaseline] = useState(false);
+  const jobRunning = ['running', 'waiting_confirmation', 'cancelling'].includes(statusData?.job?.status);
   const [alerts, setAlerts] = useState([]);
   const [alertsLoading, setAlertsLoading] = useState(true);
   const [severityFilter, setSeverityFilter] = useState('all'); // 'all' | 'critical' | 'high' | 'info'
@@ -336,8 +341,20 @@ export function OverviewView({
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {filteredSites.map((site) => {
-              const diff = (site.files?.modified || 0) + (site.files?.added || 0) + (site.files?.removed || 0);
-              const isClean = diff === 0 && (site.files?.phpInUploads || 0) === 0;
+              const baseline = site.cleanBaseline || {};
+              const diff = baseline.changes || 0;
+              const pendingCritical = site.pending?.critical || 0;
+              const isClean = baseline.exists && diff === 0 && pendingCritical === 0 && (site.files?.phpInUploads || 0) === 0;
+              const statusText = pendingCritical > 0
+                ? `${pendingCritical} alerta(s) crítico(s) pendente(s)`
+                : !baseline.exists
+                  ? 'Sem padrão limpo salvo'
+                  : diff > 0 ? `${diff} alteração(ões) desde o padrão limpo` : 'Igual ao padrão limpo';
+              const statusColor = pendingCritical > 0 ? 'text-error' : isClean ? 'text-secondary' : 'text-amber-300';
+              const dotColor = pendingCritical > 0 ? 'bg-error' : isClean ? 'bg-secondary shadow-[0_0_6px_rgba(78,222,163,0.8)]' : 'bg-amber-300';
+              // Limpeza mais nova que o padrão salvo (ou nenhum padrão): o botão aparece em destaque.
+              const cleanupNewer = Boolean(site.lastCleanupAt) && (!baseline.savedAt || new Date(site.lastCleanupAt) > new Date(baseline.savedAt));
+              const formatDateTime = (iso) => new Date(iso).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
 
               return (
                 <div
@@ -355,14 +372,14 @@ export function OverviewView({
                           <h3 className="font-headline font-bold text-base text-on-surface leading-tight">
                             {site.name}
                           </h3>
-                          <span className="font-mono text-xs text-secondary flex items-center gap-1.5 mt-0.5">
-                            <span className="w-1.5 h-1.5 rounded-full bg-secondary shadow-[0_0_6px_rgba(78,222,163,0.8)]" />
-                            {isClean ? '100% Operacional & Blindado' : `${diff} alteração(ões)`}
+                          <span className={`font-mono text-xs ${statusColor} flex items-center gap-1.5 mt-0.5`}>
+                            <span className={`w-1.5 h-1.5 rounded-full ${dotColor}`} />
+                            {statusText}
                           </span>
                         </div>
                       </div>
                       <span className="px-2 py-0.5 bg-surface-container-highest rounded text-on-surface-variant font-mono text-[10px]">
-                        {site.database ? 'DB + SFTP' : 'SFTP'}
+                        {site.database?.checked ? 'DB + SFTP' : 'SFTP'}
                       </span>
                     </div>
 
@@ -378,15 +395,26 @@ export function OverviewView({
 
                       <div className="flex items-center justify-between p-2 rounded bg-surface-container-lowest">
                         <span className="text-on-surface-variant">Banco Remoto MySQL</span>
-                        <span className={site.database ? 'text-secondary' : 'text-outline'}>
-                          {site.database ? `${site.database.users || 0} usuário(s) • Conectado` : 'Desativado'}
+                        <span className={site.database?.checked ? 'text-secondary' : 'text-outline'}>
+                          {site.database?.checked
+                            ? `${site.database.users?.length || 0} usuário(s) • ${site.database.admins || 0} admin • Conectado`
+                            : 'Não conferido'}
                         </span>
                       </div>
 
                       <div className="flex items-center justify-between p-2 rounded bg-surface-container-lowest">
                         <span className="text-on-surface-variant">Drop-ins / mu-plugins</span>
                         <span className="text-secondary">
-                          {site.files?.muPluginsCount || 0} mu-plugin(s) ativo(s)
+                          {site.files?.dropins?.length || 0} drop-in(s) • {site.files?.muPlugins?.length || 0} mu-plugin(s)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 p-2 rounded bg-surface-container-lowest">
+                        <span className="text-on-surface-variant">Padrão limpo</span>
+                        <span className={`text-right ${baseline.exists ? (diff > 0 ? 'text-amber-300' : 'text-secondary') : 'text-outline'}`}>
+                          {baseline.exists
+                            ? `${baseline.savedAt ? `salvo em ${formatDateTime(baseline.savedAt)}` : 'salvo'} • ${diff > 0 ? `${diff} diferença(s)` : 'sem diferenças'}`
+                            : 'não salvo'}
                         </span>
                       </div>
 
@@ -399,8 +427,8 @@ export function OverviewView({
 
                       <div className="flex items-center justify-between p-2 rounded bg-surface-container-lowest">
                         <span className="text-on-surface-variant">Marcadores de Malware</span>
-                        <span className={(site.files?.malwareMarkers || 0) > 0 ? 'text-error font-bold' : 'text-secondary'}>
-                          {(site.files?.malwareMarkers || 0) > 0 ? `${site.files.malwareMarkers} detectado(s)` : '0 marcadores'}
+                        <span className={(site.pending?.malwareMarkers || 0) > 0 ? 'text-error font-bold' : 'text-secondary'}>
+                          {(site.pending?.malwareMarkers || 0) > 0 ? `${site.pending.malwareMarkers} pendente(s)` : '0 marcadores'}
                         </span>
                       </div>
 
@@ -412,6 +440,24 @@ export function OverviewView({
                       </div>
                     </div>
                   </div>
+
+                  {/* Padrão limpo: aparece depois de uma limpeza que cobriu o site */}
+                  {site.lastCleanupAt && site.scanned && (
+                    <button
+                      type="button"
+                      onClick={() => { setForceCleanBaseline(false); setCleanBaselineSite(site); }}
+                      disabled={jobRunning}
+                      title={jobRunning ? 'Aguarde o trabalho em andamento terminar' : 'Varre o site agora e grava o estado atual como padrão limpo'}
+                      className={`mb-2 w-full py-2 px-3 rounded-lg font-headline font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                        cleanupNewer
+                          ? 'bg-secondary text-black hover:brightness-110'
+                          : 'bg-surface-container text-on-surface-variant hover:bg-surface-container-high'
+                      }`}
+                    >
+                      <span className="material-symbols-outlined text-base">verified</span>
+                      {cleanupNewer ? 'Salvar como padrão limpo (limpeza de ' + formatDateTime(site.lastCleanupAt) + ')' : 'Atualizar padrão limpo'}
+                    </button>
+                  )}
 
                   {/* Actions do Card: Ver Logs do Site & Testar */}
                   <div className="flex items-center gap-2 pt-2 border-t border-outline-variant/20">
@@ -753,6 +799,71 @@ export function OverviewView({
       )}
 
       {/* Modal de Teste de Conectividade do Site */}
+      {cleanBaselineSite && (() => {
+        const site = cleanBaselineSite;
+        const critical = site.pending?.critical || 0;
+        const high = site.pending?.high || 0;
+        const canConfirm = critical === 0 || forceCleanBaseline;
+        return (
+          <div className="fixed inset-0 z-50 bg-surface-container-lowest/80 backdrop-blur-md flex items-center justify-center p-4">
+            <div className="w-full max-w-lg bg-surface-container-low border border-secondary/40 rounded-xl shadow-2xl overflow-hidden flex flex-col">
+              <div className="px-5 py-3.5 bg-surface-container border-b border-outline-variant/30 flex items-center gap-2">
+                <span className="material-symbols-outlined text-secondary">verified</span>
+                <h3 className="font-headline font-bold text-sm text-on-surface">Salvar padrão limpo — {site.name}</h3>
+              </div>
+              <div className="p-5 flex flex-col gap-3 text-sm text-on-surface-variant">
+                <p>
+                  O site é varrido agora e o estado encontrado (arquivos com hash, usuários e dados do banco) passa a ser o
+                  padrão limpo <strong className="text-on-surface">só deste site</strong>. As próximas varreduras comparam
+                  com ele: arquivo novo, alterado ou apagado aparece no card e no Scanner como diferença.
+                </p>
+                <p>Os alertas pendentes do site são encerrados. Os outros sites não mudam.</p>
+                {site.lastCleanupAt && (
+                  <p className="font-mono text-xs">Última limpeza do site: {new Date(site.lastCleanupAt).toLocaleString('pt-BR')}</p>
+                )}
+                {critical > 0 ? (
+                  <div className="p-3 rounded-lg bg-error/10 border border-error/40 text-error text-xs flex flex-col gap-2">
+                    <span>
+                      O site tem {critical} alerta(s) crítico(s) pendente(s){high ? ` e ${high} alto(s)` : ''}. Salvar agora gravaria
+                      como confiável o que ainda pode estar infectado. O recomendado é gerar e executar um plano de limpeza antes.
+                    </span>
+                    <label className="flex items-center gap-2 cursor-pointer text-on-surface">
+                      <input type="checkbox" checked={forceCleanBaseline} onChange={(e) => setForceCleanBaseline(e.target.checked)} />
+                      Conferi os alertas e quero salvar mesmo assim
+                    </label>
+                  </div>
+                ) : (
+                  <p className="text-xs">
+                    Se a varredura encontrar algum alerta crítico, o padrão não é salvo e o motivo aparece no terminal.
+                    {high ? ` Há ${high} alerta(s) alto(s) pendente(s), que não impedem salvar.` : ''}
+                  </p>
+                )}
+              </div>
+              <div className="px-5 py-3 bg-surface-container border-t border-outline-variant/30 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCleanBaselineSite(null)}
+                  className="px-4 py-2 rounded-lg bg-surface-container-high text-on-surface text-xs font-headline font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!canConfirm || jobRunning}
+                  onClick={() => {
+                    onSaveCleanBaseline?.(site.key, critical > 0 && forceCleanBaseline);
+                    setCleanBaselineSite(null);
+                  }}
+                  className="px-4 py-2 rounded-lg bg-secondary text-black text-xs font-headline font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {critical > 0 ? 'Salvar mesmo assim' : 'Varrer e salvar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {testResult && (
         <div className="fixed inset-0 z-50 bg-surface-container-lowest/80 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-lg bg-surface-container-low border border-primary/40 rounded-xl shadow-2xl overflow-hidden flex flex-col">

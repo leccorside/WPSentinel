@@ -566,6 +566,7 @@ export default function App() {
               onTriggerFullScan={() => askScope('scan_full')}
               onOpenCleanup={() => setActiveView('cleanup')}
               onTriggerMonitor={triggerMonitor}
+              onSaveCleanBaseline={(siteKey, force) => triggerJob(force ? 'save_clean_baseline_force' : 'save_clean_baseline', siteKey)}
             />
           )}
 

@@ -408,6 +408,8 @@ Si no es seguro editar una página, no la modifica y la envía a revisión manua
 
 La primera línea base refleja el estado inicial del servidor; las firmas maliciosas siguen detectándose. **Utiliza `npm run reset-baseline` solamente tras verificar que el estado remoto es confiable**; también sustituye la línea base usada por la limpieza. La redefinición marca como resueltas las alertas anteriores (el estado actual pasa a ser el confiable) y solo se graba si todos los sitios se verifican con éxito; si alguno falla, se mantiene la línea base anterior.
 
+Para un solo sitio, después de la limpieza, usa el botón **"Salvar como padrão limpo"** en la tarjeta del sitio (Visión general), o `node src/monitor.mjs --once --save-clean-baseline --site=<clave>`. El sitio se vuelve a analizar y solo se reemplaza su entrada en la línea base; la tarjeta muestra cuántos archivos cambiaron desde ese estado limpio. Si el sitio aún tiene una alerta crítica pendiente, no se guarda (código 3), salvo que marques "guardar de todos modos" en el panel (`--force`).
+
 <a id="section-10"></a>
 
 ## 📄 Informes y auditoría

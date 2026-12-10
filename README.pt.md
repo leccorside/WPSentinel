@@ -535,6 +535,8 @@ Depois de uma limpeza, execute `run-scan.cmd` para confirmar o estado.
 
 Na primeira execução, o estado atual é salvo como referência. Mesmo assim, assinaturas perigosas e arquivos em locais proibidos são analisados e alertados. Use `npm run reset-baseline` somente depois de confirmar que o estado remoto é confiável; esse comando também substitui a baseline usada pela limpeza. A redefinição marca como resolvidos os alertas anteriores (o estado atual passa a ser o confiável) e só é gravada se todos os sites forem verificados com sucesso; se algum falhar, a baseline anterior é mantida.
 
+Para um site só, depois da limpeza, use o botão **"Salvar como padrão limpo"** no card do site (Visão Geral), ou `node src/monitor.mjs --once --save-clean-baseline --site=<chave>`. O site é varrido de novo e só a entrada dele na baseline é trocada; o card passa a mostrar quantos arquivos mudaram desde esse padrão. Se o site ainda tiver alerta crítico pendente, o padrão não é salvo (saída 3), a não ser que você marque "salvar mesmo assim" no painel (`--force`).
+
 ## 📄 Relatórios e auditoria
 
 Cada varredura e cada limpeza grava uma seção em `reports/REPORT-DD.MM.AA.txt` (data de Brasília). O

@@ -408,6 +408,8 @@ Pages that cannot be edited safely are left untouched and sent for manual review
 
 The initial baseline reflects whatever was on the server at first scan. Malicious signatures are still detected. **Only use `npm run reset-baseline` after independently confirming that the remote state is trustworthy**; this command also replaces the trusted baseline used for cleanup. Resetting marks earlier alerts as resolved (the current state becomes the trusted one) and is only saved if every site is scanned successfully; if any site fails, the previous baseline is kept.
 
+For a single site, after a cleanup, use the **"Salvar como padrão limpo"** button on the site card (Overview), or `node src/monitor.mjs --once --save-clean-baseline --site=<key>`. The site is scanned again and only its own baseline entry is replaced; the card then shows how many files changed since that clean state. If the site still has a pending critical alert, nothing is saved (exit code 3) unless you tick "save anyway" in the panel (`--force`).
+
 <a id="section-10"></a>
 
 ## 📄 Reports and audit trail

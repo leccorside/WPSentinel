@@ -76,25 +76,31 @@ const DROPIN_PATTERN = /^wp-content\/(?:db|advanced-cache|object-cache)\.php$|^w
 // ---------------------------------------------------------------------------------------------------------------
 // Resumo de um site para a Visão Geral, só com o que o último ciclo gravou.
 
-export function summarizeSite(site, siteState, siteBaseline) {
-  if (!siteState) return { key: site.key, name: site.name, url: site.url, scanned: false };
+// baselineTrustedAt: data da baseline global, usada quando a entrada do site não tem a própria (padrão limpo salvo
+// pelo card do site grava trustedAt dentro de sites[chave]; a redefinição global grava só no topo).
+export function summarizeSite(site, siteState, siteBaseline, baselineTrustedAt = null) {
+  const cleanBaseline = { exists: Boolean(siteBaseline?.files), savedAt: siteBaseline?.files ? (siteBaseline.trustedAt || baselineTrustedAt || null) : null };
+  if (!siteState) return { key: site.key, name: site.name, url: site.url, scanned: false, cleanBaseline };
   const http = siteState.lastHttp || {};
   const db = siteState.database;
   const users = siteState.users || [];
   const files = siteState.files || {};
   const paths = Object.keys(files);
+  const integrity = countByStatus(compareFiles(files, siteBaseline?.files));
   return {
     key: site.key,
     name: site.name,
     url: site.url,
     scanned: true,
     scannedAt: siteState.scannedAt || null,
+    cleanBaseline: { ...cleanBaseline, changes: cleanBaseline.exists ? integrity.changed + integrity.new + integrity.removed : null },
     files: {
       monitored: paths.length,
       unreadable: siteState.unreadable || [],
       muPlugins: paths.filter((rel) => rel.startsWith('wp-content/mu-plugins/')),
       dropins: paths.filter((rel) => DROPIN_PATTERN.test(rel)),
-      integrity: countByStatus(compareFiles(files, siteBaseline?.files)),
+      phpInUploads: paths.filter((rel) => /^wp-content\/uploads\/.+\.(?:php\d*|phtml|phar)$/i.test(rel)).length,
+      integrity,
     },
     http: {
       homeStatus: http.homeStatus ?? null,
