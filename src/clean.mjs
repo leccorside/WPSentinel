@@ -16,7 +16,7 @@ import { assertSftp, connectSftpWithRetry, dataPaths, loadSites, sftpKey, writeF
 import { DROPIN_FILES, classifyPhp, isCacheRootPhp, isDropin } from './dropins.mjs';
 import { MU_PLUGINS_DIR, MU_PLUGIN_MAX_BYTES, classifyMuPlugin, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
 import { analyzeThemes, isThemePhp, listThemePhp, officialThemePackage } from './themes.mjs';
-import { MALICIOUS_PLUGIN } from './plugins.mjs';
+import { MALICIOUS_PLUGIN, pluginSlugOf } from './plugins.mjs';
 import { appendAlertEvents } from './alert-log.mjs';
 import { compareCore, coreChecksums, isCoreAreaPhp, isCorePath, listCoreFiles, mapLimit as coreMapLimit, md5 as coreMd5, officialCoreFile, readCoreVersion } from './core.mjs';import { appendSection, bullet, dateBR, timeBR } from './report.mjs';
 import { RESOLVING_EVENTS, lastCleanupFinder, selectSites, siteArg } from './scope.mjs';
@@ -1028,16 +1028,34 @@ async function executeFileActions(actions, completed) {
         if (await sftp.exists(remotePath) !== 'd') continue;
         // Backup da pasta inteira, conferido arquivo a arquivo pela contagem, antes de apagar.
         const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-        const remoteFiles = await countRemoteFiles(sftp, remotePath);
+        // Plugin da lista proibida (MALICIOUS_PLUGIN) sai sempre: o antivírus da máquina costuma pôr em quarentena os
+        // webshells plantados nele assim que são baixados (visto no wp-file-manager do vilavet em 10/12/2026), e
+        // aí o backup nunca fica completo. Os arquivos que faltam vão para o log e para a revisão manual.
+        const forced = MALICIOUS_PLUGIN.test(pluginSlugOf(action.path) ?? '');
+        const remoteList = await listRemoteFiles(sftp, remotePath);
         await fs.mkdir(local, { recursive: true });
-        await sftp.downloadDir(remotePath, local);
-        const localFiles = await countLocalFiles(local);
-        if (localFiles !== remoteFiles) {
-          throw new Error(`Backup incompleto de ${action.path} (${localFiles} de ${remoteFiles} arquivos); a pasta não foi apagada`);
+        try {
+          await sftp.downloadDir(remotePath, local);
+        } catch (error) {
+          if (!forced) throw error;
+          console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
+        }
+        const localSet = new Set(await listLocalFiles(local));
+        const missing = remoteList.filter((rel) => !localSet.has(rel));
+        if (missing.length && !forced) {
+          throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
+        }
+        if (missing.length) {
+          console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
+          plan.manualReview.push({
+            severity: 'high', site: site.key,
+            message: `${action.path} apagado (plugin proibido) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
+            details: { path: action.path, missing },
+          });
         }
         await sftp.rmdir(remotePath, true);
         completed.push(action);
-        console.log(`Pasta removida: ${site.name}/${action.path} (${remoteFiles} arquivo(s) no backup)`);
+        console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
         continue;
       }
       if (await sftp.exists(remotePath)) {
@@ -1391,17 +1409,22 @@ function uniqueActions(actions) {
 
 // Arquivos comuns numa pasta remota, recursivamente (links e especiais não entram: o backup não os copia, então
 // uma pasta com eles nunca passa na conferência e não é apagada).
-async function countRemoteFiles(sftp, dir) {
-  let total = 0;
+// Caminhos relativos (com "/") dos arquivos de uma pasta remota, recursivo.
+async function listRemoteFiles(sftp, dir, prefix = '') {
+  const files = [];
   for (const entry of await sftp.list(dir)) {
-    if (entry.type === 'd') total += await countRemoteFiles(sftp, `${dir}/${entry.name}`);
-    else if (entry.type === '-') total += 1;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.type === 'd') files.push(...await listRemoteFiles(sftp, `${dir}/${entry.name}`, rel));
+    else if (entry.type === '-') files.push(rel);
   }
-  return total;
+  return files;
 }
 
-async function countLocalFiles(dir) {
-  return (await fs.readdir(dir, { withFileTypes: true, recursive: true })).filter((entry) => entry.isFile()).length;
+// Mesma lista para a cópia local do backup.
+async function listLocalFiles(dir) {
+  return (await fs.readdir(dir, { withFileTypes: true, recursive: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(dir, path.join(entry.parentPath ?? entry.path, entry.name)).split(path.sep).join('/'));
 }
 
 function isSafeRemoteRelativePath(value) {
