@@ -459,7 +459,9 @@ caminhos que estão num item do último plano, recusa o `wp-config.php` e outros
 durante uma varredura ou limpeza. O botão **Excluir todos**, no cabeçalho da revisão manual, faz o mesmo com todos os
 itens pendentes que têm arquivo ou pasta, com um código só (`EXCLUIR-TODOS-<início do ID do plano>`). Os itens vão
 em lotes, com o progresso na tela. Um item que falha não para os outros, e o resumo no fim lista o que não foi
-apagado. Itens já marcados como revisados ficam de fora.
+apagado. Itens já marcados como revisados ficam de fora. O botão **Marcar todos como revisados**, ao lado, marca
+de uma vez todos os itens pendentes do plano (pede um segundo clique para confirmar) e não apaga nada no site. Serve,
+por exemplo, depois de reinstalar um site limpo, quando a revisão se enche de "Novo arquivo monitorado".
 
 **O que é apagado do site não é copiado para o computador.** O conteúdo é malware, e o antivírus da máquina acusaria
 e poria a cópia em quarentena. Isso vale para os arquivos e pastas apagados pela limpeza, pela exclusão manual e

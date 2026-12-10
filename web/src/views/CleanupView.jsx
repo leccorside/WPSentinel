@@ -146,6 +146,35 @@ export function CleanupView({
     }
   };
 
+  // "Marcar todos como revisados": primeiro clique pede confirmação (o botão muda de texto por 6 s), o segundo grava.
+  const [markAllConfirm, setMarkAllConfirm] = useState(false);
+  const [markingAll, setMarkingAll] = useState(false);
+  const handleMarkAll = async () => {
+    const keys = manualReview.filter((item) => !item.reviewed).map((item) => item.key);
+    if (!keys.length) return;
+    if (!markAllConfirm) {
+      setMarkAllConfirm(true);
+      setTimeout(() => setMarkAllConfirm(false), 6000);
+      return;
+    }
+    setMarkAllConfirm(false);
+    setMarkingAll(true);
+    try {
+      // Lotes de 500 chaves: o corpo JSON do servidor aceita até 100 KB.
+      let marked = 0;
+      for (let i = 0; i < keys.length; i += 500) {
+        const res = await api.manualReview.markAll(keys.slice(i, i + 500));
+        marked += res.marked || 0;
+      }
+      setToastMessage({ type: 'success', text: `${marked} item(ns) marcado(s) como revisado(s).` });
+      if (onReloadPlan) onReloadPlan();
+    } catch (err) {
+      setToastMessage({ type: 'error', text: `Falha ao marcar todos: ${err.message}` });
+    } finally {
+      setMarkingAll(false);
+    }
+  };
+
   // Exclusão manual (só com registro, sem cópia no computador) do arquivo/pasta de um item de revisão. Mesmo código do servidor: EXCLUIR-<chave>.
   const deleteCodeFor = (item) => `EXCLUIR-${String(item?.key || '').slice(0, 6).toUpperCase()}`;
 
@@ -767,6 +796,30 @@ export function CleanupView({
                 <span className="font-sans text-xs text-on-surface-variant hidden sm:inline">
                   Decisão do operador registrada no painel
                 </span>
+                {pendingManualCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={isExecuting || markingAll}
+                    onClick={handleMarkAll}
+                    title="Marca como revisados todos os itens pendentes deste plano. Não apaga nada no site."
+                    className={`px-3 py-1.5 rounded-lg font-headline text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      markAllConfirm
+                        ? 'bg-amber-400 text-black hover:opacity-90'
+                        : 'bg-secondary/15 text-secondary border border-secondary/40 hover:bg-secondary/25'
+                    }`}
+                  >
+                    <span className={`material-symbols-outlined text-sm ${markingAll ? 'animate-spin' : ''}`}>
+                      {markingAll ? 'progress_activity' : 'done_all'}
+                    </span>
+                    <span>
+                      {markingAll
+                        ? 'Marcando...'
+                        : markAllConfirm
+                          ? `Confirmar: marcar ${pendingManualCount}`
+                          : `Marcar todos como revisados (${pendingManualCount})`}
+                    </span>
+                  </button>
+                )}
                 {bulkItems.length > 0 && (
                   <button
                     type="button"

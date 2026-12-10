@@ -92,6 +92,8 @@ export const api = {
     list: () => request('/api/manual-review'),
     mark: (key, reviewed, notes = '') =>
       request('/api/manual-review/mark', { method: 'POST', body: JSON.stringify({ key, reviewed, notes }) }),
+    markAll: (keys) =>
+      request('/api/manual-review/mark-all', { method: 'POST', body: JSON.stringify({ keys }) }),
     remove: (key, confirmation) =>
       request('/api/manual-review/delete', { method: 'POST', body: JSON.stringify({ key, confirmation }) }),
     // "Excluir todos": um lote de até 50 itens por chamada.

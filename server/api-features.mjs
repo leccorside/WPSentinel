@@ -277,6 +277,25 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     res.json({ ok: true, key, reviewed: Boolean(reviewed) });
   }));
 
+  // "Marcar todos como revisados": as chaves vêm do painel (os pendentes que ele mostra) e só as que existem no plano
+  // atual são gravadas, numa única escrita do reviewed-items.json. Não apaga nada no site.
+  router.post('/manual-review/mark-all', route(async (req, res) => {
+    const keys = req.body?.keys;
+    if (!Array.isArray(keys) || !keys.length) throw httpError(400, 'Envie a lista de itens (keys).');
+    const { value: plan } = await readPlan(dataDir);
+    const valid = new Set((plan?.manualReview || []).map((item) => makeItemKey(item)));
+    const reviewedMap = await readReviewedMap();
+    const now = new Date().toISOString();
+    let marked = 0;
+    for (const key of new Set(keys.map(String))) {
+      if (!valid.has(key) || reviewedMap[key]) continue;
+      reviewedMap[key] = { reviewedAt: now, notes: 'Marcado com "Marcar todos como revisados"' };
+      marked += 1;
+    }
+    if (marked) await fs.writeFile(reviewedFile, `${JSON.stringify(reviewedMap, null, 2)}\n`, 'utf8');
+    res.json({ ok: true, marked, ignored: keys.length - marked });
+  }));
+
   // Apaga (sem cópia no computador, só com registro) o arquivo ou pasta de um item de revisão manual. Só caminhos que estão num item do último
   // plano; exige o código EXCLUIR-<chave> e nenhum trabalho/ciclo do monitor em andamento.
   router.post('/manual-review/delete', route(async (req, res) => {
