@@ -16,7 +16,7 @@ import SftpClient from 'ssh2-sftp-client';
 import { loadSites, saveSites, sanitizeSite, connectSftpWithRetry, describeDbError } from '../src/config.mjs';
 import { lookupServerIps, parseSessions, suspiciousReasons } from '../src/sessions.mjs';
 import { ENV_FILE, readEnvFile } from './config.mjs';
-import { confirmationFor, deleteReviewedPath, isDeletablePath } from './manual-delete.mjs';
+import { batchConfirmationFor, confirmationFor, deleteReviewedPath, isDeletablePath, openSftp } from './manual-delete.mjs';
 import { readAlerts, readBaseline, readPlan, readState, summarizeSite } from './data.mjs';
 
 const ALLOWED_CONFIG_KEYS = new Set([
@@ -304,6 +304,60 @@ export function createFeaturesRouter({ paths, orchestrator = null }) {
     reviewedMap[key] = { reviewedAt: new Date().toISOString(), notes: `${result.kind} apagado(a) pelo painel; backup em ${result.backup}` };
     await fs.writeFile(reviewedFile, `${JSON.stringify(reviewedMap, null, 2)}\n`, 'utf8');
     res.json({ ok: true, key, ...result });
+  }));
+
+  // "Excluir todos": apaga (com backup, um por um) os arquivos/pastas dos itens de revisão manual indicados. O painel
+  // manda os itens em lotes (keys) para mostrar o progresso e não esbarrar no limite de 5 min por requisição do Node.
+  // Mesmas travas da exclusão individual, com um código só: EXCLUIR-TODOS-<início do ID do plano>. Uma falha não para
+  // os outros itens; cada resultado volta na resposta.
+  router.post('/manual-review/delete-batch', route(async (req, res) => {
+    const { keys, confirmation } = req.body || {};
+    if (!Array.isArray(keys) || !keys.length || keys.length > 50) throw httpError(400, 'Envie de 1 a 50 itens (keys) por lote.');
+    const { value: plan } = await readPlan(dataDir);
+    if (!plan?.id) throw httpError(404, 'Nenhum plano gerado. Gere o plano de novo.');
+    if (String(confirmation || '').trim() !== batchConfirmationFor(plan.id)) {
+      throw httpError(400, `Código de confirmação incorreto. Digite exatamente ${batchConfirmationFor(plan.id)}.`);
+    }
+    const runtime = orchestrator?.getRuntime();
+    if (runtime?.job && ['running', 'waiting_confirmation'].includes(runtime.job.status)) {
+      throw httpError(409, `Há um trabalho em andamento (${runtime.job.label}). Aguarde terminar.`);
+    }
+    if (runtime?.monitor?.state === 'running') {
+      throw httpError(409, 'O monitor está no meio de um ciclo. Aguarde o ciclo terminar.');
+    }
+    const byKey = new Map((plan.manualReview || []).map((item) => [makeItemKey(item), item]));
+    const sites = loadSites(readEnvFile() || {}, dataDir);
+    const connections = new Map();
+    const results = [];
+    try {
+      for (const key of keys) {
+        const item = byKey.get(key);
+        const rel = item?.details?.path;
+        try {
+          if (!item) throw httpError(404, 'item não está no plano atual');
+          if (!rel || !isDeletablePath(rel)) throw httpError(400, 'o item não aponta para um arquivo ou pasta que possa ser apagado');
+          const site = sites.find((candidate) => candidate.key === item.site);
+          if (!site) throw httpError(404, `site ${item.site} não está mais cadastrado`);
+          if (!connections.has(site.key)) connections.set(site.key, await openSftp(site));
+          const result = await deleteReviewedPath({ site, rel, dataDir, reportsDir, reason: item.message, sftp: connections.get(site.key) });
+          results.push({ key, ok: true, ...result });
+        } catch (error) {
+          // Já apagado por outro meio: conta como resolvido.
+          const gone = error.status === 404 && item && rel;
+          results.push({ key, ok: false, gone: Boolean(gone), path: rel || null, error: error.message });
+        }
+      }
+    } finally {
+      for (const client of connections.values()) await client.end().catch(() => {});
+    }
+    const reviewedMap = await readReviewedMap();
+    const now = new Date().toISOString();
+    for (const r of results) {
+      if (r.ok) reviewedMap[r.key] = { reviewedAt: now, notes: `${r.kind} apagado(a) pelo painel ("Excluir todos"); backup em ${r.backup}` };
+      else if (r.gone) reviewedMap[r.key] = { reviewedAt: now, notes: 'Já não existia no servidor ("Excluir todos")' };
+    }
+    await fs.writeFile(reviewedFile, `${JSON.stringify(reviewedMap, null, 2)}\n`, 'utf8');
+    res.json({ ok: true, results });
   }));
 
   // 6. Gestão Dinâmica de Sites (Configuração 100% via Tela)

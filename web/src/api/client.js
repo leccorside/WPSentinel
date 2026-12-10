@@ -94,6 +94,9 @@ export const api = {
       request('/api/manual-review/mark', { method: 'POST', body: JSON.stringify({ key, reviewed, notes }) }),
     remove: (key, confirmation) =>
       request('/api/manual-review/delete', { method: 'POST', body: JSON.stringify({ key, confirmation }) }),
+    // "Excluir todos": um lote de até 50 itens por chamada.
+    removeBatch: (keys, confirmation) =>
+      request('/api/manual-review/delete-batch', { method: 'POST', body: JSON.stringify({ keys, confirmation }) }),
   },
   notifications: {
     list: () => request('/api/notifications'),

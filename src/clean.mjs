@@ -17,6 +17,7 @@ import { DROPIN_FILES, classifyPhp, isCacheRootPhp, isDropin } from './dropins.m
 import { MU_PLUGINS_DIR, MU_PLUGIN_MAX_BYTES, classifyMuPlugin, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
 import { analyzeThemes, isThemePhp, listThemePhp, officialThemePackage } from './themes.mjs';
 import { MALICIOUS_PLUGIN, pluginSlugOf } from './plugins.mjs';
+import { KIT_HTACCESS_MAX_BYTES, MANAGED_HTACCESS, coreDirsFrom, isInside, isKitHtaccess, isProtectedDir, planKitDirectories } from './kit-dirs.mjs';
 import { appendAlertEvents } from './alert-log.mjs';
 import { compareCore, coreChecksums, isCoreAreaPhp, isCorePath, listCoreFiles, mapLimit as coreMapLimit, md5 as coreMd5, officialCoreFile, readCoreVersion } from './core.mjs';import { appendSection, bullet, dateBR, timeBR } from './report.mjs';
 import { RESOLVING_EVENTS, lastCleanupFinder, selectSites, siteArg } from './scope.mjs';
@@ -148,6 +149,8 @@ const ignoredInPlanMessages = new Set([
   'Arquivo do núcleo difere do oficial',
   'PHP fora do pacote oficial no núcleo',
   'PHP malicioso no núcleo do WordPress',
+  // Pastas e .htaccess do kit: conferidos ao vivo na montagem do plano (src/kit-dirs.mjs).
+  'Pastas com o .htaccess do kit de malware',
 ]);
 
 for (const alert of pendingAlerts) {
@@ -178,6 +181,19 @@ for (const alert of pendingAlerts) {
 }
 
 plan.fileActions.push(...await inspectMalwareMarkers());
+// Pasta do kit apagada inteira cobre o que está dentro dela: as outras ações e os itens de revisão desses caminhos saem.
+const kitDirectories = plan.fileActions.filter((a) => a.type === 'delete_kit_directory');
+const kitHtaccess = new Set(plan.fileActions.filter((a) => a.type === 'delete_kit_htaccess').flatMap((a) => a.paths.map((rel) => `${a.site}|${rel}`)));
+const insideKitDir = (site, rel) => typeof rel === 'string' && (kitHtaccess.has(`${site}|${rel}`)
+  || kitDirectories.some((dir) => dir.site === site && rel !== dir.path && isInside(rel, dir.path)));
+if (kitDirectories.length || kitHtaccess.size) {
+  const actionsBefore = plan.fileActions.length;
+  const reviewBefore = plan.manualReview.length;
+  plan.fileActions = plan.fileActions.filter((a) => !insideKitDir(a.site, a.path));
+  plan.manualReview = plan.manualReview.filter((item) => !insideKitDir(item.site, item.details?.path));
+  const dropped = actionsBefore - plan.fileActions.length + reviewBefore - plan.manualReview.length;
+  if (dropped) console.log(`${dropped} ação(ões)/item(ns) de revisão dentro de pastas do kit saíram do plano (a pasta inteira é apagada).`);
+}
 // Arquivo de tema ou do núcleo que será restaurado da cópia oficial não é apagado por um alerta antigo do mesmo caminho,
 // e o alerta antigo dele sai da revisão manual (a restauração cobre).
 const restoredPaths = new Set(plan.fileActions.filter((a) => a.type === 'restore_theme_file' || a.type === 'restore_core_file').map((a) => `${a.site}|${a.path}`));
@@ -238,7 +254,7 @@ plan.fileActions = plan.fileActions.filter((action) => {
 
 // Home com links ocultos: verificada de novo após a execução. Sem nenhuma ação automática que possa ser a origem
 // (código ou banco do site), vira revisão manual com os domínios vistos agora.
-const HOME_SOURCE_ACTIONS = new Set(['delete_directory', 'delete_file', 'remove_malicious_active_plugins', 'delete_malicious_snippets', 'delete_malicious_options', 'remove_hidden_links', 'remove_hidden_links_options']);
+const HOME_SOURCE_ACTIONS = new Set(['delete_directory', 'delete_kit_directory', 'delete_file', 'remove_malicious_active_plugins', 'delete_malicious_snippets', 'delete_malicious_options', 'remove_hidden_links', 'remove_hidden_links_options']);
 plan.verifyHome = [];
 for (const [siteKey, found] of homeSpam) {
   plan.verifyHome.push({ site: siteKey, links: found.hosts.length, dominios: [...new Set(found.hosts)].length, visto_como: found.agents });
@@ -331,9 +347,11 @@ async function writeCleanReport(status, { completed = [], failures = [], verific
       remove_malicious_active_plugins: 'Plugins maliciosos retirados da lista de ativos', delete_malicious_snippets: 'Snippets maliciosos removidos',
       delete_spam_content: 'Spam removido', remove_hidden_links: 'Links externos ocultos removidos', delete_spam_revisions: 'Revisões com spam removidas',
       remove_hidden_links_options: 'Links ocultos removidos de opções do banco',
+      delete_kit_directory: 'Pasta do kit de malware removida', delete_kit_htaccess: '.htaccess do kit removidos',
     };
     const describe = (a) => {
-      const extra = ['delete_file', 'delete_directory', 'ensure_uploads_htaccess', 'restore_root_htaccess', 'ensure_wp_config_constants', 'ensure_wp_content_htaccess', 'make_root_htaccess_readonly', 'restore_theme_file', 'restore_core_file'].includes(a.type) ? `${a.path} (${a.reason})`
+      if (a.type === 'delete_kit_htaccess') return `${labels[a.type]}: ${a.paths.length} arquivo(s) — ${a.paths.slice(0, 8).join(', ')}${a.paths.length > 8 ? ', …' : ''}`;
+      const extra = ['delete_file', 'delete_directory', 'delete_kit_directory', 'ensure_uploads_htaccess', 'restore_root_htaccess', 'ensure_wp_config_constants', 'ensure_wp_content_htaccess', 'make_root_htaccess_readonly', 'restore_theme_file', 'restore_core_file'].includes(a.type) ? `${a.path} (${a.reason})`
         : a.type === 'delete_users' ? `${a.logins?.length ? `${a.logins.join(', ')} — ` : ''}IDs ${a.ids.join(', ')}`
           : a.type === 'remove_known_cron_hooks' ? a.hooks.join(', ')
             : a.type === 'remove_malicious_active_plugins' ? a.plugins.join(', ')
@@ -690,11 +708,19 @@ async function inspectMalwareMarkers() {
           }
         }
         actions.push(...await inspectCore(sftp, site));
+        const kit = await inspectKitDirectories(sftp, site);
+        actions.push(...kit.actions);
         // Bloqueio de PHP em uploads, conferido agora pela sonda (403 = bloqueado). Sem bloqueio: cria o .htaccess ou
         // acrescenta o bloco ao existente (preserva regras de outros plugins). Se o bloco já está lá e mesmo assim não
-        // dá 403, o servidor ignora .htaccess (ex.: Nginx): revisão manual em vez de repetir.
+        // dá 403, o servidor ignora .htaccess (ex.: Nginx): revisão manual em vez de repetir. O .htaccess do kit em
+        // uploads (que também dá 403, mas libera o index.php/cache.php dele) é trocado inteiro pelo padrão.
         const probe = await probeStatus(site);
-        if (probe !== null && probe !== 403) {
+        if (kit.uploadsHtaccessIsKit) {
+          actions.push({
+            type: 'ensure_uploads_htaccess', site: site.key, path: UPLOADS_HTACCESS, mode: 'replace',
+            reason: `O ${UPLOADS_HTACCESS} é o do kit de malware; regravar com o bloqueio de PHP padrão`,
+          });
+        } else if (probe !== null && probe !== 403) {
           const remoteHtaccess = `${site.remoteRoot}/${UPLOADS_HTACCESS}`;
           const current = (await sftp.exists(remoteHtaccess)) ? normalizeBuffer(await sftp.get(remoteHtaccess)).toString('utf8') : null;
           if (current !== null && /FilesMatch[^>]*php[\s\S]*?Require all denied/i.test(current)) {
@@ -777,6 +803,39 @@ async function inspectMalwareMarkers() {
     await pool.close();
   }
   return actions;
+}
+
+// Pastas e .htaccess do kit (src/kit-dirs.mjs). Os .htaccess vêm do inventário da última varredura (state.json) e são
+// conferidos agora, um a um: pasta criada pelo kit sai inteira (delete_kit_directory); nas pastas legítimas sai só o
+// .htaccess (uma ação delete_kit_htaccess por site, com a lista).
+async function inspectKitDirectories(sftp, site) {
+  const known = Object.keys(state.sites?.[site.key]?.files || {}).filter((rel) => rel === '.htaccess' || rel.endsWith('/.htaccess'));
+  const kitDirs = [];
+  await coreMapLimit(known, 4, async (rel) => {
+    const remote = `${site.remoteRoot}/${rel}`;
+    if (await sftp.exists(remote) !== '-') return;
+    const body = normalizeBuffer(await sftp.get(remote));
+    if (body.length <= KIT_HTACCESS_MAX_BYTES && isKitHtaccess(body.toString('latin1'))) kitDirs.push(rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '');
+  });
+  const uploadsHtaccessIsKit = kitDirs.includes('wp-content/uploads');
+  if (!kitDirs.length) return { actions: [], uploadsHtaccessIsKit };
+  const installed = await readCoreVersion(sftp, site.remoteRoot);
+  const sums = installed ? await coreChecksums(installed.version, installed.locale, CORE_CHECKSUMS_DIR) : null;
+  const coreDirs = coreDirsFrom(sums?.files);
+  if (!coreDirs) console.warn(`Pastas do kit em ${site.name}: núcleo sem checksums; pastas extras de wp-admin/wp-includes só saem pelas regras de pasta "eco".`);
+  const result = await planKitDirectories(kitDirs, {
+    coreDirs,
+    listDir: (dir) => sftp.list(dir ? `${site.remoteRoot}/${dir}` : site.remoteRoot),
+  });
+  const actions = result.deleteDirs.map((dir) => ({ type: 'delete_kit_directory', site: site.key, path: dir.path, reason: `Pasta do kit de malware: ${dir.reason}` }));
+  if (result.htaccess.length) {
+    actions.push({
+      type: 'delete_kit_htaccess', site: site.key, path: '.htaccess (kit)', paths: result.htaccess,
+      reason: `${result.htaccess.length} .htaccess do kit em pastas legítimas (a pasta fica, só o .htaccess sai)`,
+    });
+  }
+  console.log(`Kit em ${site.name}: ${kitDirs.length} .htaccess do kit; ${result.deleteDirs.length} pasta(s) do kit a apagar, ${result.htaccess.length} .htaccess a apagar sozinhos`);
+  return { actions, uploadsHtaccessIsKit };
 }
 
 // Núcleo do WordPress conferido com os checksums oficiais da versão instalada (src/core.mjs). Arquivo diferente →
@@ -925,12 +984,14 @@ async function executeFileActions(actions, completed, failures) {
             await fs.mkdir(path.dirname(local), { recursive: true });
             await fs.writeFile(local, current, 'utf8');
           }
-          const content = current === null ? UPLOADS_HTACCESS_CONTENT : `${current.replace(/\s*$/, '')}\n\n${UPLOADS_PHP_BLOCK}\n`;
+          // replace: o .htaccess atual é o do kit (src/kit-dirs.mjs) e é trocado inteiro pelo padrão.
+          const replace = current === null || (action.mode === 'replace' && isKitHtaccess(current));
+          const content = replace ? UPLOADS_HTACCESS_CONTENT : `${current.replace(/\s*$/, '')}\n\n${UPLOADS_PHP_BLOCK}\n`;
           await sftp.put(Buffer.from(content, 'utf8'), remotePath);
           await trustWrittenFile(site, sftp, action.path, Buffer.from(content, 'utf8'));
           completed.push(action);
           const probe = await probeStatus(site);
-          console.log(`Bloqueio de PHP em uploads ${current === null ? 'criado' : 'acrescentado ao .htaccess existente'}: ${site.name}/${action.path} — sonda agora: HTTP ${probe ?? 'sem resposta'}${probe === 403 ? ' (bloqueado)' : ' (ATENÇÃO: ainda não bloqueia; o servidor pode ignorar .htaccess)'}`);
+          console.log(`Bloqueio de PHP em uploads ${current === null ? 'criado' : replace ? 'regravado no lugar do .htaccess do kit' : 'acrescentado ao .htaccess existente'}: ${site.name}/${action.path} — sonda agora: HTTP ${probe ?? 'sem resposta'}${probe === 403 ? ' (bloqueado)' : ' (ATENÇÃO: ainda não bloqueia; o servidor pode ignorar .htaccess)'}`);
           continue;
         }
         if (action.type === 'restore_theme_file' || action.type === 'restore_core_file') {
@@ -1063,36 +1124,49 @@ async function executeFileActions(actions, completed, failures) {
         if (action.type === 'delete_directory') {
           if (!REMOVABLE_DIRECTORY.test(action.path)) throw new Error(`Pasta fora de wp-content/plugins|themes recusada: ${action.path}`);
           if (await sftp.exists(remotePath) !== 'd') continue;
-          // Backup da pasta inteira, conferido arquivo a arquivo pela contagem, antes de apagar.
-          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-          // Plugin da lista proibida (MALICIOUS_PLUGIN) sai sempre: o antivírus da máquina costuma pôr em quarentena os
-          // webshells plantados nele assim que são baixados (visto no wp-file-manager do vilavet em 10/12/2026), e
-          // aí o backup nunca fica completo. Os arquivos que faltam vão para o log e para a revisão manual.
+          // Plugin da lista proibida (MALICIOUS_PLUGIN) sai mesmo com backup incompleto (ver removeDirectoryWithBackup).
           const forced = MALICIOUS_PLUGIN.test(pluginSlugOf(action.path) ?? '');
-          const remoteList = await listRemoteFiles(sftp, remotePath);
-          await fs.mkdir(local, { recursive: true });
-          try {
-            await sftp.downloadDir(remotePath, local);
-          } catch (error) {
-            if (!forced) throw error;
-            console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
-          }
-          const localSet = new Set(await listLocalFiles(local));
-          const missing = remoteList.filter((rel) => !localSet.has(rel));
-          if (missing.length && !forced) {
-            throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
-          }
-          if (missing.length) {
-            console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
-            plan.manualReview.push({
-              severity: 'high', site: site.key,
-              message: `${action.path} apagado (plugin proibido) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
-              details: { path: action.path, missing },
-            });
-          }
-          await sftp.rmdir(remotePath, true);
+          await removeDirectoryWithBackup(sftp, site, action, remotePath, { forced, label: 'plugin proibido' });
           completed.push(action);
-          console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
+          continue;
+        }
+        if (action.type === 'delete_kit_directory') {
+          // Conferido de novo na hora: pasta que nunca é apagada inteira é recusada, e o .htaccess do kit tem de
+          // continuar lá (src/kit-dirs.mjs).
+          if (isProtectedDir(action.path)) throw new Error(`Pasta protegida recusada: ${action.path}`);
+          if (await sftp.exists(remotePath) !== 'd') continue;
+          const htaccess = `${remotePath}/.htaccess`;
+          if (await sftp.exists(htaccess) !== '-' || !isKitHtaccess(normalizeBuffer(await sftp.get(htaccess)).toString('latin1'))) {
+            throw new Error(`O .htaccess do kit não está mais em ${action.path}; a pasta não foi apagada`);
+          }
+          await removeDirectoryWithBackup(sftp, site, action, remotePath, { forced: true, label: 'pasta do kit' });
+          completed.push(action);
+          continue;
+        }
+        if (action.type === 'delete_kit_htaccess') {
+          // Um .htaccess do kit por pasta legítima. Cada um é conferido de novo (só sai se ainda for o do kit) e vai para
+          // o backup antes de ser apagado. Os que falharem fazem a ação falhar no fim, sem parar os outros.
+          const errors = [];
+          let removed = 0;
+          for (const rel of action.paths) {
+            try {
+              if (!isSafeRemoteRelativePath(rel) || !rel.endsWith('.htaccess') || MANAGED_HTACCESS.has(rel)) throw new Error('caminho recusado');
+              const remote = `${site.remoteRoot}/${rel}`;
+              if (await sftp.exists(remote) !== '-') continue;
+              const body = normalizeBuffer(await sftp.get(remote));
+              if (!isKitHtaccess(body.toString('latin1'))) continue;
+              const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...rel.split('/'));
+              await fs.mkdir(path.dirname(local), { recursive: true });
+              await fs.writeFile(local, body);
+              await sftp.delete(remote, false);
+              removed += 1;
+            } catch (error) {
+              errors.push(`${rel}: ${error.message}`);
+            }
+          }
+          console.log(`.htaccess do kit removidos: ${site.name} — ${removed} de ${action.paths.length}`);
+          if (errors.length) throw new Error(`${errors.length} .htaccess do kit não removido(s): ${errors.slice(0, 5).join('; ')}${errors.length > 5 ? '…' : ''}`);
+          completed.push(action);
           continue;
         }
         if (await sftp.exists(remotePath)) {
@@ -1414,13 +1488,14 @@ async function verifyPublishedPages(actions) {
 function printPlan(value) {
   console.log(`\nPlano ${value.id} — ${value.scope ? `só o site ${value.scope.join(', ')}` : 'todos os sites'}`);
   for (const action of value.fileActions) {
-    if (action.type === 'ensure_uploads_htaccess') console.log(`  [ARQUIVO] ${action.mode === 'create' ? 'criar' : 'complementar'} ${action.site}/${action.path} — ${action.reason}`);
+    if (action.type === 'ensure_uploads_htaccess') console.log(`  [ARQUIVO] ${action.mode === 'create' ? 'criar' : action.mode === 'replace' ? 'regravar' : 'complementar'} ${action.site}/${action.path} — ${action.reason}`);
     else if (action.type === 'restore_root_htaccess') console.log(`  [ARQUIVO] ${action.mode === 'create' ? 'criar' : 'regravar'} ${action.site}/${action.path} — ${action.reason}`);
     else if (action.type === 'ensure_wp_content_htaccess') console.log(`  [ARQUIVO] ${action.mode === 'create' ? 'criar' : 'regravar'} ${action.site}/${action.path} — ${action.reason}`);
     else if (action.type === 'ensure_wp_config_constants') console.log(`  [ARQUIVO] ajustar ${action.site}/${action.path} — ${action.reason}`);
     else if (action.type === 'make_root_htaccess_readonly') console.log(`  [PERMISSÃO] ${action.site}/${action.path} — ${action.reason}`);
     else if (action.type === 'restore_theme_file' || action.type === 'restore_core_file') console.log(`  [ARQUIVO] restaurar ${action.site}/${action.path} — ${action.reason}`);
-    else console.log(`  [${action.type === 'delete_directory' ? 'PASTA' : 'ARQUIVO'}] excluir ${action.site}/${action.path} — ${action.reason}`);
+    else if (action.type === 'delete_kit_htaccess') console.log(`  [ARQUIVO] excluir ${action.paths.length} .htaccess do kit em ${action.site} — ${action.paths.slice(0, 5).join(', ')}${action.paths.length > 5 ? ', …' : ''}`);
+    else console.log(`  [${action.type === 'delete_directory' || action.type === 'delete_kit_directory' ? 'PASTA' : 'ARQUIVO'}] excluir ${action.site}/${action.path} — ${action.reason}`);
   }
   for (const action of value.databaseActions) console.log(`  [BANCO] ${action.site}: ${action.type} — ${action.reason}`);
   for (const home of value.verifyHome || []) {
@@ -1450,6 +1525,37 @@ function uniqueActions(actions) {
 
 // Arquivos comuns numa pasta remota, recursivamente (links e especiais não entram: o backup não os copia, então
 // uma pasta com eles nunca passa na conferência e não é apagada).
+// Backup da pasta inteira, conferido arquivo a arquivo, e só então a remoção. Com forced, a pasta sai mesmo com o
+// backup incompleto: o antivírus da máquina costuma pôr em quarentena os webshells assim que são baixados (visto no
+// wp-file-manager do vilavet em 10/12/2026), e aí o backup nunca fica completo. Os arquivos que faltam vão para o log e
+// para a revisão manual.
+async function removeDirectoryWithBackup(sftp, site, action, remotePath, { forced, label }) {
+  const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+  const remoteList = await listRemoteFiles(sftp, remotePath);
+  await fs.mkdir(local, { recursive: true });
+  try {
+    await sftp.downloadDir(remotePath, local);
+  } catch (error) {
+    if (!forced) throw error;
+    console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
+  }
+  const localSet = new Set(await listLocalFiles(local));
+  const missing = remoteList.filter((rel) => !localSet.has(rel));
+  if (missing.length && !forced) {
+    throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
+  }
+  if (missing.length) {
+    console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
+    plan.manualReview.push({
+      severity: 'high', site: site.key,
+      message: `${action.path} apagado (${label}) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
+      details: { pasta: action.path, missing },
+    });
+  }
+  await sftp.rmdir(remotePath, true);
+  console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
+}
+
 // Caminhos relativos (com "/") dos arquivos de uma pasta remota, recursivo.
 async function listRemoteFiles(sftp, dir, prefix = '') {
   const files = [];

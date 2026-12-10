@@ -108,6 +108,9 @@ todos no `.env` (nada de site fica no código), então ele serve para qualquer W
   `.sc_*`, `.kk_*`, `.gk_*`, `.gt_*`, `.grd_*`, `.sd_*`, `.bt_*`, `.swm_*`, `.rd_*`, até 64 bytes) geram
   alerta crítico por pasta. A regra fica em `src/malware-markers.mjs` e também é usada pela limpeza;
 - PHP em `uploads`, arquivos PHP ocultos, nomes perigosos e assinaturas de webshell;
+- pastas com o `.htaccess` do kit de malware (bloqueia PHP com todas as variações de maiúsculas e a extensão
+  `suspected`, e às vezes libera só o `index.php`/`cache.php` do kit). Gera alerta crítico em todo ciclo enquanto
+  houver algum. A regra fica em `src/kit-dirs.mjs` e também é usada pela limpeza (ver "Pastas do kit" abaixo);
 - drop-ins (`wp-content/db.php`, `advanced-cache.php`, `object-cache.php`) e PHP solto em `wp-content/cache/`
   (subpastas de plugins de cache ficam de fora). O conteúdo é classificado em `src/dropins.mjs`: malicioso
   (assinatura de malware ou código ofuscado) gera alerta crítico em todo ciclo; origem não reconhecida gera
@@ -450,7 +453,27 @@ Na Central de Limpeza do painel, cada item de revisão manual mostra o motivo re
 ou pasta. Quando o item aponta para um arquivo ou pasta, há o botão **Excluir**: o painel faz o backup, apaga e
 registra no relatório do dia, depois que o operador digita o código `EXCLUIR-<código>` mostrado na tela. Só aceita
 caminhos que estão num item do último plano, recusa o `wp-config.php` e outros arquivos centrais, e não roda
-durante uma varredura ou limpeza.
+durante uma varredura ou limpeza. O botão **Excluir todos**, no cabeçalho da revisão manual, faz o mesmo com todos os
+itens pendentes que têm arquivo ou pasta, com um código só (`EXCLUIR-TODOS-<início do ID do plano>`). Os itens vão
+em lotes, com o progresso na tela. Um item que falha não para os outros, e o resumo no fim lista o que não foi
+apagado. Itens já marcados como revisados ficam de fora.
+
+**Pastas do kit** (`src/kit-dirs.mjs`). O kit cria pastas próprias e espalha o `.htaccess` dele por pastas
+legítimas. O plano lê os `.htaccess` do inventário da última varredura, confere um a um e separa os dois casos:
+
+- **a pasta sai inteira** (com backup) quando é uma pasta desconhecida na raiz do site sem outro WordPress dentro
+  (ex.: `br`, `images`, `.tmb`), uma pasta dentro de `.well-known/acme-challenge`, uma pasta de `wp-admin` ou
+  `wp-includes` que não existe no pacote oficial da versão instalada (apagada a partir da primeira pasta fora do
+  pacote), uma pasta "eco" (mesmo nome da pasta-mãe, como `images/images` e `js/js`) ou o início de uma cadeia
+  eco, sem PHP além do `index.php`/`cache.php` do kit, ou uma pasta só com o `.htaccess` e o
+  `index.php`/`cache.php` do kit (acima de 200 bytes, para não pegar o "silence is golden");
+- **só o `.htaccess` sai** nas pastas legítimas: raiz, pastas do núcleo oficial, `wp-content` e as pastas padrão
+  dele, raiz de cada plugin e tema, `uploads/AAAA` e `uploads/AAAA/MM`, `cgi-bin` e `.well-known`.
+
+Na execução, cada pasta é conferida de novo (o `.htaccess` do kit tem de continuar lá, e uma pasta protegida é
+recusada) e sai mesmo com o backup incompleto, porque o antivírus da máquina costuma pôr os webshells em quarentena
+durante o download. Os arquivos que faltarem vão para a revisão manual. O `.htaccess` de uploads que for o do kit é
+trocado inteiro pelo padrão. Ações e itens de revisão que apontam para dentro de uma pasta do kit saem do plano.
 
 **Escopo por site.** Ao disparar varredura, varredura com hash completo ou plano de limpeza pelo painel, dá para
 escolher **todos os sites** ou **um só** (o site do filtro do cabeçalho vem pré-selecionado). Na linha de comando,
@@ -553,6 +576,7 @@ O arquivo `.env` contém segredos e está ignorado pelo Git. Não o envie por e-
 | `.monitor-data/backups/` | Backups gerados durante a limpeza. |
 | `reports/REPORT-DD.MM.AA.txt` | Relatórios diários no horário de Brasília. |
 | `src/malware-markers.mjs` | Regras de marcadores suspeitos. |
+| `src/kit-dirs.mjs` | `.htaccess` do kit e decisão entre apagar a pasta inteira ou só o `.htaccess`. |
 | `src/dropins.mjs` | Classificação de drop-ins. |
 | `src/mu-plugins.mjs` | Classificação dos PHP em `wp-content/mu-plugins`. |
 | `src/alert-log.mjs` | Gravação no `alerts.jsonl` com trava entre processos (pasta `alerts.jsonl.lock`) e em lotes. A mesma trava protege os relatórios diários, que são gravados de forma atômica (`src/report.mjs`). |

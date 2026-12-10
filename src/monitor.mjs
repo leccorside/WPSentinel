@@ -16,6 +16,7 @@ import { classifyPhp, isCacheRootPhp, isDropin } from './dropins.mjs';
 import { MU_PLUGIN_MAX_BYTES, classifyMuPlugin, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
 import { analyzeThemes, isThemePhp, themeFindings } from './themes.mjs';
 import { MALICIOUS_PLUGIN, pluginSlugOf } from './plugins.mjs';
+import { KIT_HTACCESS_MAX_BYTES, isKitHtaccess, topDirs } from './kit-dirs.mjs';
 import { compareCore, coreChecksums, isCorePath, md5 as coreMd5, readCoreVersion } from './core.mjs';
 import { createAlertWriter } from './alert-log.mjs';
 import { appendSection, bullet, dateBR, number, timeBR } from './report.mjs';
@@ -267,12 +268,16 @@ async function runCycle() {
       const officialSums = core?.files.get(rel);
       let hash = old?.hash || null;
       let fileMd5 = old?.md5 || null;
+      // .htaccess do kit (src/kit-dirs.mjs): marcado no estado; os que ainda não foram classificados são baixados uma vez.
+      const isHtaccess = path.posix.basename(rel) === '.htaccess';
+      let kit = isHtaccess ? old?.kit : undefined;
 
       // Arquivo do núcleo ainda sem MD5 no estado é baixado uma vez para entrar na conferência.
-      if ((changed || forceFullHash || (officialSums && !fileMd5)) && file.size <= MAX_DOWNLOAD_BYTES) {
+      if ((changed || forceFullHash || (officialSums && !fileMd5) || (isHtaccess && kit === undefined)) && file.size <= MAX_DOWNLOAD_BYTES) {
         const body = normalizeBuffer(await sftp.get(file.path));
         hash = crypto.createHash('sha256').update(body).digest('hex');
         fileMd5 = coreMd5(body);
+        if (isHtaccess) kit = body.length <= KIT_HTACCESS_MAX_BYTES && isKitHtaccess(body.toString('latin1'));
         if (!old || old.hash !== hash) {
           for (const finding of inspectFile(rel, body)) {
             await emitAlert(finding.severity, site.key, finding.message, { path: rel, size: file.size });
@@ -284,7 +289,7 @@ async function runCycle() {
         totals.high += 1;
       }
 
-      currentFiles[rel] = { hash, md5: fileMd5, size: file.size, mtime: file.modifyTime };
+      currentFiles[rel] = { hash, md5: fileMd5, size: file.size, mtime: file.modifyTime, ...(isHtaccess && kit !== undefined ? { kit } : {}) };
       const isOfficial = Boolean(officialSums && fileMd5 && officialSums.has(fileMd5));
       if (isOfficial && ((old && hash && old.hash && hash !== old.hash) || (!old && state.sites?.[site.key]))) {
         coreVerifiedChanges.push(rel);
@@ -298,6 +303,15 @@ async function runCycle() {
         totals.high += 1;
       }
     });
+
+    // Pastas com o .htaccess do kit: crítico em todo ciclo enquanto houver algum. A limpeza decide, ao vivo, quais
+    // pastas são do kit (apagadas inteiras) e em quais sai só o .htaccess.
+    const kitDirs = Object.entries(currentFiles).filter(([, entry]) => entry.kit).map(([rel]) => (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '(raiz)'));
+    if (kitDirs.length) {
+      const tops = topDirs(kitDirs);
+      await emitAlert('critical', site.key, 'Pastas com o .htaccess do kit de malware', { total: kitDirs.length, pastas: tops.slice(0, 20), total_pastas_no_topo: tops.length });
+      totals.critical += 1;
+    }
 
     if (state.sites?.[site.key]) {
       for (const rel of Object.keys(previous.files || {})) {

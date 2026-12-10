@@ -94,6 +94,12 @@ export function CleanupView({
   const [deleteCode, setDeleteCode] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState('');
+  // "Excluir todos" da revisão manual: confirmação única, progresso por lote e resumo no fim.
+  const [bulkOpen, setBulkOpen] = useState(false);
+  const [bulkCode, setBulkCode] = useState('');
+  const [bulkProgress, setBulkProgress] = useState(null);
+  const [bulkResult, setBulkResult] = useState(null);
+  const [bulkError, setBulkError] = useState('');
   const [jsonModalOpen, setJsonModalOpen] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const [toastMessage, setToastMessage] = useState(null);
@@ -159,6 +165,39 @@ export function CleanupView({
     } finally {
       setDeleting(false);
     }
+  };
+
+  // Itens que o "Excluir todos" apaga: os mesmos que mostram o botão "Excluir" (pendentes e com caminho).
+  const bulkItems = manualReview.filter((item) => !item.reviewed && describeReviewItem(item).path);
+  const bulkExpected = `EXCLUIR-TODOS-${String(plan?.id || '').slice(0, 6).toUpperCase()}`;
+  const BULK_CHUNK = 10;
+
+  const handleBulkDelete = async () => {
+    const keys = bulkItems.map((item) => item.key);
+    setBulkError('');
+    setBulkResult(null);
+    setBulkProgress({ done: 0, total: keys.length });
+    const results = [];
+    try {
+      for (let i = 0; i < keys.length; i += BULK_CHUNK) {
+        const res = await api.manualReview.removeBatch(keys.slice(i, i + BULK_CHUNK), bulkCode.trim());
+        results.push(...(res.results || []));
+        setBulkProgress({ done: Math.min(i + BULK_CHUNK, keys.length), total: keys.length });
+      }
+    } catch (err) {
+      setBulkError(err.message);
+    }
+    const removed = results.filter((r) => r.ok).length;
+    const gone = results.filter((r) => !r.ok && r.gone).length;
+    const failed = results.filter((r) => !r.ok && !r.gone);
+    setBulkResult({ removed, gone, failed, total: keys.length });
+    setBulkProgress(null);
+    if (onReloadPlan) onReloadPlan();
+    loadBackups();
+    setToastMessage({
+      type: failed.length ? 'error' : 'success',
+      text: `Excluir todos: ${removed} apagado(s) com backup${gone ? `, ${gone} já não existia(m)` : ''}${failed.length ? `, ${failed.length} falha(s)` : ''}.`,
+    });
   };
 
   const handleCopyJson = () => {
@@ -230,6 +269,85 @@ export function CleanupView({
           </div>
         );
       })()}
+
+      {/* Modal do "Excluir todos" (código único para o plano) */}
+      {bulkOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-md">
+          <div className="w-full max-w-lg bg-surface-container-low border border-error/60 rounded-xl shadow-2xl p-6 flex flex-col gap-4">
+            <div className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-error">delete_sweep</span>
+              <h3 className="font-headline font-bold text-base text-on-surface">
+                Excluir todos os arquivos da revisão manual
+              </h3>
+            </div>
+            {bulkResult ? (
+              <div className="flex flex-col gap-2 font-mono text-xs">
+                <span className="text-secondary">{bulkResult.removed} de {bulkResult.total} apagado(s), com backup em .monitor-data/backups/.</span>
+                {bulkResult.gone > 0 && <span className="text-on-surface-variant">{bulkResult.gone} já não existia(m) no servidor (marcados como revisados).</span>}
+                {bulkResult.failed.length > 0 && (
+                  <div className="flex flex-col gap-1">
+                    <span className="text-error">{bulkResult.failed.length} não apagado(s):</span>
+                    <ul className="max-h-48 overflow-y-auto flex flex-col gap-0.5">
+                      {bulkResult.failed.map((f) => (
+                        <li key={f.key} className="break-all text-on-surface-variant">• <span className="text-primary">{f.path || f.key}</span>: {f.error}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {bulkError && <span className="text-error">Interrompido: {bulkError}</span>}
+              </div>
+            ) : (
+              <>
+                <div className="p-3 rounded bg-surface-container font-mono text-xs flex flex-col gap-1 max-h-48 overflow-y-auto">
+                  {bulkItems.map((item) => (
+                    <span key={item.key} className="break-all">
+                      <span className="text-outline">{item.site}: </span><span className="text-primary">{describeReviewItem(item).path}</span>
+                    </span>
+                  ))}
+                </div>
+                <p className="font-sans text-xs text-on-surface-variant">
+                  {bulkItems.length} item(ns) pendente(s) com arquivo ou pasta. Cada um é baixado para <code>.monitor-data/backups/</code> antes
+                  de ser apagado e registrado no relatório do dia. Um item que falhar não impede os outros. Itens já marcados como
+                  revisados ficam de fora. Para confirmar, digite <code className="text-error font-semibold">{bulkExpected}</code>.
+                </p>
+                <input
+                  type="text"
+                  autoFocus
+                  value={bulkCode}
+                  disabled={Boolean(bulkProgress)}
+                  onChange={(e) => setBulkCode(e.target.value)}
+                  placeholder={bulkExpected}
+                  className="w-full px-3.5 py-2 bg-surface-container-lowest border border-outline-variant/40 rounded-lg text-xs font-mono text-on-surface outline-none focus:border-error"
+                />
+                {bulkProgress && (
+                  <p className="font-mono text-xs text-amber-300">Apagando (com backup)... {bulkProgress.done} de {bulkProgress.total}</p>
+                )}
+                {bulkError && <p className="font-mono text-xs text-error">{bulkError}</p>}
+              </>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(bulkProgress)}
+                onClick={() => { setBulkOpen(false); setBulkResult(null); setBulkError(''); }}
+                className="px-3 py-1.5 rounded-lg font-headline text-xs font-semibold bg-surface-container hover:bg-surface-container-high text-on-surface-variant cursor-pointer disabled:opacity-40"
+              >
+                {bulkResult ? 'Fechar' : 'Cancelar'}
+              </button>
+              {!bulkResult && (
+                <button
+                  type="button"
+                  disabled={Boolean(bulkProgress) || bulkCode.trim() !== bulkExpected || bulkItems.length === 0}
+                  onClick={handleBulkDelete}
+                  className="px-3 py-1.5 rounded-lg font-headline text-xs font-semibold bg-error text-on-error disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {bulkProgress ? 'Apagando...' : `Excluir ${bulkItems.length} item(ns)`}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast Notification */}
       {toastMessage && (
@@ -553,7 +671,7 @@ export function CleanupView({
                       <div className="flex items-start gap-3">
                         <div className="w-8 h-8 rounded bg-error-container/20 text-error flex items-center justify-center shrink-0 mt-0.5">
                           <span className="material-symbols-outlined text-base">
-                            {action.action === 'restore' ? 'settings_backup_restore' : action.type === 'delete_directory' ? 'folder_delete' : 'delete_sweep'}
+                            {action.action === 'restore' ? 'settings_backup_restore' : action.type === 'delete_directory' || action.type === 'delete_kit_directory' ? 'folder_delete' : 'delete_sweep'}
                           </span>
                         </div>
                         <div className="flex flex-col gap-1">
@@ -563,8 +681,12 @@ export function CleanupView({
                                 ? 'Restauração de Arquivo Canônico da Baseline'
                                 : action.type === 'delete_directory'
                                 ? `Remoção de ${action.path?.includes('/themes/') ? 'Tema' : 'Plugin'} Malicioso (pasta inteira)`
+                                : action.type === 'delete_kit_directory'
+                                ? 'Remoção de Pasta do Kit de Malware (pasta inteira)'
+                                : action.type === 'delete_kit_htaccess'
+                                ? `Remoção de ${action.paths?.length || 0} .htaccess do Kit (as pastas ficam)`
                                 : action.type === 'ensure_uploads_htaccess'
-                                ? `Bloqueio de PHP em uploads (${action.mode === 'create' ? 'criar .htaccess' : 'complementar .htaccess'})`
+                                ? `Bloqueio de PHP em uploads (${action.mode === 'create' ? 'criar .htaccess' : action.mode === 'replace' ? 'trocar o .htaccess do kit' : 'complementar .htaccess'})`
                                 : action.type === 'restore_root_htaccess'
                                 ? `.htaccess da raiz no padrão (${action.mode === 'create' ? 'criar' : 'regravar'}, somente leitura)`
                                 : action.type === 'ensure_wp_content_htaccess'
@@ -600,12 +722,21 @@ export function CleanupView({
                     </div>
 
                     <div className="mt-2 p-2.5 rounded bg-surface-container font-mono text-xs text-on-surface-variant flex items-center justify-between flex-wrap gap-2">
-                      <div className="flex items-center gap-2 truncate max-w-xl">
-                        <span className="text-outline text-[11px]">Caminho:</span>
-                        <code className="text-error font-semibold text-[11px] truncate">
-                          {action.path}
-                        </code>
-                      </div>
+                      {action.type === 'delete_kit_htaccess' ? (
+                        <details className="max-w-xl">
+                          <summary className="cursor-pointer text-[11px] text-outline">Ver os {action.paths?.length || 0} caminhos</summary>
+                          <ul className="mt-1 max-h-48 overflow-y-auto text-[11px] text-error flex flex-col gap-0.5">
+                            {(action.paths || []).map((rel) => <li key={rel} className="break-all">{rel}</li>)}
+                          </ul>
+                        </details>
+                      ) : (
+                        <div className="flex items-center gap-2 truncate max-w-xl">
+                          <span className="text-outline text-[11px]">Caminho:</span>
+                          <code className="text-error font-semibold text-[11px] truncate">
+                            {action.path}
+                          </code>
+                        </div>
+                      )}
                       <span className="text-outline text-[10px]">
                         Backup em .monitor-data/backups/
                       </span>
@@ -633,9 +764,22 @@ export function CleanupView({
                   {pendingManualCount} Pendente{pendingManualCount !== 1 ? 's' : ''} / {manualReview.length} Total
                 </span>
               </div>
-              <span className="font-sans text-xs text-on-surface-variant hidden sm:inline">
-                Decisão do operador registrada no painel
-              </span>
+              <div className="flex items-center gap-3">
+                <span className="font-sans text-xs text-on-surface-variant hidden sm:inline">
+                  Decisão do operador registrada no painel
+                </span>
+                {bulkItems.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isExecuting}
+                    onClick={() => { setBulkOpen(true); setBulkCode(''); setBulkError(''); setBulkResult(null); }}
+                    className="px-3 py-1.5 rounded-lg font-headline text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer bg-error text-on-error hover:opacity-90 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <span className="material-symbols-outlined text-sm">delete_sweep</span>
+                    <span>Excluir todos ({bulkItems.length})</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {manualReview.length === 0 ? (

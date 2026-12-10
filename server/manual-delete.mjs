@@ -21,16 +21,25 @@ export function isDeletablePath(rel) {
 
 // Código que o operador digita para confirmar (mesma ideia do LIMPAR-<ID> da limpeza).
 export const confirmationFor = (key) => `EXCLUIR-${String(key).slice(0, 6).toUpperCase()}`;
+// Código do "Excluir todos": vale para o plano atual inteiro.
+export const batchConfirmationFor = (planId) => `EXCLUIR-TODOS-${String(planId).slice(0, 6).toUpperCase()}`;
 
-export async function deleteReviewedPath({ site, rel, dataDir, reportsDir, reason }) {
+// Conexão SFTP para várias exclusões seguidas no mesmo site ("Excluir todos" no painel).
+export async function openSftp(site) {
+  const client = new SftpClient(`manual-delete-${site.key}-${Date.now()}`);
+  await connectSftpWithRetry(client, site.sftp, { readyTimeout: 20000, maxAttempts: 2 });
+  return client;
+}
+
+// sftp: conexão já aberta (openSftp), que fica aberta no fim; sem ela, uma conexão é aberta e fechada só para esta exclusão.
+export async function deleteReviewedPath({ site, rel, dataDir, reportsDir, reason, sftp = null }) {
   if (!isDeletablePath(rel)) throw Object.assign(new Error(`Caminho recusado: ${rel}`), { status: 400 });
-  const id = crypto.createHash('sha256').update(`${site.key}:${rel}:${Date.now()}`).digest('hex').slice(0, 10).toUpperCase();
+  const id = crypto.createHash('sha256').update(`${site.key}:${rel}:${Date.now()}:${Math.random()}`).digest('hex').slice(0, 10).toUpperCase();
   const remote = `${site.remoteRoot}/${rel}`.replace(/\/+/g, '/');
   const local = path.join(dataDir, 'backups', `${id}-${site.key}-arquivos`, ...rel.split('/'));
-  const client = new SftpClient(`manual-delete-${id}`);
+  const client = sftp || await openSftp(site);
   let result;
   try {
-    await connectSftpWithRetry(client, site.sftp, { readyTimeout: 20000, maxAttempts: 2 });
     const type = await client.exists(remote);
     if (!type) throw Object.assign(new Error(`Não existe mais no servidor: ${rel}`), { status: 404 });
     if (type === 'd') {
@@ -52,7 +61,7 @@ export async function deleteReviewedPath({ site, rel, dataDir, reportsDir, reaso
       throw Object.assign(new Error(`Tipo não suportado (${type}): ${rel}`), { status: 400 });
     }
   } finally {
-    await client.end().catch(() => {});
+    if (!sftp) await client.end().catch(() => {});
   }
 
   const backup = path.relative(path.dirname(dataDir), path.join(dataDir, 'backups', `${id}-${site.key}-arquivos`)).replace(/\\/g, '/');
