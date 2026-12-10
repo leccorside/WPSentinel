@@ -14,7 +14,7 @@ import { cleanElementorRaw, findHiddenBlocks, scanElementorData, stripHiddenBloc
 import { MARKER_DIRS, isMalwareMarker } from './malware-markers.mjs';
 import { assertSftp, connectSftpWithRetry, dataPaths, describeDbError, loadSites, sftpKey, writeFileAtomic } from './config.mjs';
 import { DROPIN_FILES, classifyPhp, isCacheRootPhp, isDropin } from './dropins.mjs';
-import { MU_PLUGINS_DIR, MU_PLUGIN_MAX_BYTES, classifyMuPlugin, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
+import { MU_PLUGINS_DIR, MU_PLUGIN_MAX_BYTES, classifyMuPlugin, gotoObfuscation, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
 import { analyzeThemes, isThemePhp, listThemePhp, officialThemePackage } from './themes.mjs';
 import { MALICIOUS_PLUGIN, pluginSlugOf } from './plugins.mjs';
 import { KIT_HTACCESS_MAX_BYTES, MANAGED_HTACCESS, coreDirsFrom, isInside, isKitHtaccess, isProtectedDir, planKitDirectories } from './kit-dirs.mjs';
@@ -85,6 +85,7 @@ const automaticFileMessages = new Set([
   'comando do sistema vindo da requisição',
   'assert controlado pela requisição',
   'include controlado pela requisição',
+  'código ofuscado com goto',
   'Arquivo conhecido de persistência maliciosa',
 ]);
 
@@ -904,6 +905,7 @@ async function suspiciousPlugin(sftp, remote, entry) {
 // Sinais fortes do kit (todos os plugins falsos do drlui614 batem em pelo menos um).
 function malwareSignals(text) {
   if (/all_plugins|pre_current_active_plugins|Stealth Mode/i.test(text)) return 'se esconde da lista de plugins';
+  if (gotoObfuscation(text)) return 'código ofuscado com goto';
   const obfuscated = /gzinflate|gzuncompress|str_rot13|\beval\s*\(|create_function/i.test(text);
   if (obfuscated && /\$_(?:POST|GET|REQUEST|COOKIE)\b/.test(text)) return 'código ofuscado controlado pela requisição';
   if (obfuscated && text.split('\n').some((line) => line.length > 2000)) return 'código ofuscado em linha gigante';

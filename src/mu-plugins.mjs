@@ -17,6 +17,18 @@ const XOR_DECODER = /chr\s*\(\s*ord\s*\([^)]*\)\s*\^\s*ord\s*\(/i;
 const CHR_BUILT_CALL = /\.=\s*chr\s*\(\s*\$\w+\s*\)[\s\S]{0,300}?return\s+\$\w+\s*\(\s*\$\w+\s*\)/i;
 // Comentário aleatório impresso antes do <?php (marca do kit, ex.: <!--EuQYiXmr-->).
 const LEADING_MARKER = /^﻿?\s*(<!--[A-Za-z0-9]{6,12}-->)\s*<\?php/;
+// Ofuscação com goto (ex.: moddofuns.php do vilavet, 10/12/2026): o código salta entre rótulos aleatórios e monta nomes
+// de função com escapes concatenados ("\162" . "\141" ...) ou superglobais com variáveis variáveis ${$a[19 + 12] . ...}.
+// Só goto não basta: o núcleo do WordPress usa (class-wp-html-processor.php tem 19). Nenhum dos 10.296 PHP legítimos
+// conferidos em 10/12/2026 (núcleo 7.2, plugins e temas de dois sites) junta goto com esses nomes montados.
+const GOTO_JUMP = /\bgoto\s+[A-Za-z_]\w*\s*;/g;
+const ESCAPED_CONCAT = /"(?:\\[0-7]{3}|\\x[0-9a-fA-F]{2})"\s*\./g;
+const COMPUTED_VARVAR = /\$\{\s*\$\w+\s*\[\s*-?\d+\s*[-+]\s*-?\d+\s*\]\s*\./;
+const count = (text, pattern) => (text.match(pattern) || []).length;
+export function gotoObfuscation(text) {
+  if (count(text, GOTO_JUMP) < 10) return false;
+  return count(text, ESCAPED_CONCAT) >= 3 || COMPUTED_VARVAR.test(text);
+}
 // Regras clássicas de webshell/backdoor (as mesmas do monitor para arquivos novos ou alterados).
 const PHP_RULES = [
   ['webshell conhecido', /\b(?:FilesMan|WSO(?:\s|_)*Shell|b374k|alfa[ _-]?shell|c99shell|r57shell)\b/i],
@@ -30,6 +42,7 @@ export function phpMalwareSignal(text) {
   const marker = text.match(LEADING_MARKER)?.[1];
   if (marker) return `comentário injetado antes do <?php: ${marker}`;
   if (XOR_DECODER.test(text) && CHR_BUILT_CALL.test(text)) return 'código ofuscado (XOR e funções montadas com chr())';
+  if (gotoObfuscation(text)) return 'código ofuscado com goto (nomes montados por escapes)';
   const signature = malwareSignature(text);
   if (signature) return `assinatura de malware: ${signature.slice(0, 40)}`;
   for (const [reason, pattern] of PHP_RULES) if (pattern.test(text)) return reason;

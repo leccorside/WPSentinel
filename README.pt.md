@@ -118,7 +118,10 @@ todos no `.env` (nada de site fica no código), então ele serve para qualquer W
   LiteSpeed, Redis Object Cache, Query Monitor etc.) não gera alerta;
 - PHP em `wp-content/mu-plugins` (carregado em toda requisição, sem ativação), classificado em
   `src/mu-plugins.mjs`. É malicioso quando tem timestamp no nome, texto antes do `<?php`, ofuscação XOR com funções
-  montadas por `chr()` ou assinatura de malware, e gera alerta crítico em todo ciclo. A home com HTTP 200 também é
+  montadas por `chr()`, ofuscação com `goto` (10 ou mais saltos junto com nomes montados por escapes, como
+  `"\162" . "\141"`, ou variáveis variáveis com índice calculado, como `${$a[19 + 12] . ...}`) ou assinatura de
+  malware, e gera alerta crítico em todo ciclo. A regra do `goto` vale também para PHP novo ou alterado em
+  qualquer pasta (alerta "código ofuscado com goto", que a limpeza apaga sozinha) e para o PHP a mais no núcleo. A home com HTTP 200 também é
   conferida: página em branco ou incompleta, ou comentário injetado antes do HTML, gera alerta crítico;
 - núcleo do WordPress (`src/core.mjs`): cada arquivo monitorado fora de `wp-content` é comparado por MD5 com os
   checksums oficiais da versão instalada (`api.wordpress.org/core/checksums`, guardados em

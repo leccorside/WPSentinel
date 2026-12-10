@@ -13,7 +13,7 @@ import { lookupServerIps, parseSessions, suspiciousReasons } from './sessions.mj
 import { MARKER_DIRS, isMalwareMarker } from './malware-markers.mjs';
 import { assertSftp, connectSftpWithRetry, dataPaths, describeDbError, loadSites, sftpKey, writeFileAtomic } from './config.mjs';
 import { classifyPhp, isCacheRootPhp, isDropin } from './dropins.mjs';
-import { MU_PLUGIN_MAX_BYTES, classifyMuPlugin, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
+import { MU_PLUGIN_MAX_BYTES, classifyMuPlugin, gotoObfuscation, isMuPluginPhp, phpMalwareSignal } from './mu-plugins.mjs';
 import { analyzeThemes, isThemePhp, themeFindings } from './themes.mjs';
 import { MALICIOUS_PLUGIN, pluginSlugOf } from './plugins.mjs';
 import { KIT_HTACCESS_MAX_BYTES, isKitHtaccess, topDirs } from './kit-dirs.mjs';
@@ -538,6 +538,7 @@ function inspectFile(relativePath, buffer) {
     if (!phpLike && message.startsWith('PHP ')) continue;
     if (pattern.test(text)) findings.push({ severity, message });
   }
+  if (phpLike && gotoObfuscation(text)) findings.push({ severity: 'critical', message: 'código ofuscado com goto' });
   return findings;
 }
 
