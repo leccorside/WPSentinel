@@ -277,26 +277,41 @@ if (answer.trim() !== confirmation) {
 }
 
 const completed = [];
+const failures = [];
 let verification = [];
 try {
-  await executeFileActions(plan.fileActions, completed);
+  await executeFileActions(plan.fileActions, completed, failures);
   await executeDatabaseActions(plan.databaseActions, completed);
   verification = [...await verifyPublishedPages(completed), ...await verifyHomes(plan.verifyHome)];
 } catch (error) {
-  await writeCleanReport('erro', { completed, error });
+  await writeCleanReport('erro', { completed, failures, error });
   throw error;
 }
-await writeCleanReport('executada', { completed, verification });
+await writeCleanReport(failures.length ? 'executada-com-falhas' : 'executada', { completed, failures, verification });
 
-const event = {
-  timestamp: new Date().toISOString(), severity: 'info', site: 'monitor',
-  message: 'cleanup_completed', details: { planId: plan.id, sites: sites.map((s) => s.key), completed, verification },
-};
-await appendAlertEvents(ALERT_FILE, event);
-console.log(`\nLimpeza ${plan.id} concluída: ${completed.length} ação(ões). Execute a varredura novamente para validar.`);
+// cleanup_completed marca como resolvidos os alertas dos sites listados em details.sites (src/scope.mjs). Site com
+// ação que falhou fica de fora, para os alertas dele continuarem pendentes, e ganha um alerta próprio com as falhas.
+const failedSites = new Set(failures.map((failure) => failure.action.site));
+const now = new Date().toISOString();
+await appendAlertEvents(ALERT_FILE, [
+  {
+    timestamp: now, severity: 'info', site: 'monitor', message: 'cleanup_completed',
+    details: { planId: plan.id, sites: sites.map((s) => s.key).filter((key) => !failedSites.has(key)), completed, verification, failures },
+  },
+  ...[...failedSites].map((siteKey) => ({
+    timestamp: now, severity: 'high', site: siteKey, message: 'Limpeza: ação de arquivo falhou (as demais seguiram)',
+    details: { planId: plan.id, failures: failures.filter((failure) => failure.action.site === siteKey).map(({ action, error }) => ({ type: action.type, path: action.path, error })) },
+  })),
+]);
+if (failures.length) {
+  console.log(`\nLimpeza ${plan.id} concluída com ${failures.length} falha(s): ${completed.length} ação(ões) feitas. Veja o relatório e rode a varredura.`);
+  process.exitCode = 1;
+} else {
+  console.log(`\nLimpeza ${plan.id} concluída: ${completed.length} ação(ões). Execute a varredura novamente para validar.`);
+}
 
 // Seção do relatório diário (reports/REPORT-DD.MM.AA.txt) para esta execução da limpeza.
-async function writeCleanReport(status, { completed = [], verification = [], error = null } = {}) {
+async function writeCleanReport(status, { completed = [], failures = [], verification = [], error = null } = {}) {
   try {
     const labels = {
       delete_file: 'Arquivo removido', delete_directory: 'Pasta removida', ensure_uploads_htaccess: 'Bloqueio de PHP em uploads aplicado',
@@ -323,8 +338,10 @@ async function writeCleanReport(status, { completed = [], verification = [], err
       'nada-pendente': 'NENHUMA AÇÃO NECESSÁRIA — nada foi alterado.',
       cancelada: `CANCELADA — confirmação incorreta; nada foi alterado (${allActions.length} ação(ões) propostas).`,
       executada: `EXECUTADA — ${completed.length} de ${allActions.length} ação(ões) concluídas.`,
-      erro: `INTERROMPIDA POR ERRO — ${completed.length} de ${allActions.length} ação(ões) concluídas antes do erro: ${error?.message}`,
+      'executada-com-falhas': `EXECUTADA COM FALHAS — ${completed.length} de ${allActions.length} ação(ões) concluídas; ${failures.length} falharam (marcadas com [FALHOU] abaixo) e as demais seguiram.`,
+      erro: `INTERROMPIDA POR ERRO — ${completed.length} de ${allActions.length} ação(ões) concluídas antes do erro: ${error?.message}${failures.length ? ` (antes disso, ${failures.length} ação(ões) de arquivo falharam)` : ''}`,
     }[status];
+    const executed = status === 'executada' || status === 'executada-com-falhas' || status === 'erro';
     const summary = [
       `Plano: ${plan.id}`,
       `Sites: ${sites.map((s) => `${s.name} (${new URL(s.url).hostname})`).join(', ')}`,
@@ -333,13 +350,14 @@ async function writeCleanReport(status, { completed = [], verification = [], err
     ];
     const lines = [];
     const done = new Set(completed);
+    const failed = new Map(failures.map((failure) => [failure.action, failure.error]));
     for (const site of sites) {
       const proposed = allActions.filter((a) => a.site === site.key);
       const review = plan.manualReview.filter((m) => m.site === site.key);
       lines.push(`${site.name.toUpperCase()} — ${site.url}`, '');
       if (!proposed.length) lines.push(...bullet('Nenhuma ação automática necessária.'));
       for (const a of proposed) {
-        const prefix = status === 'executada' || status === 'erro' ? (done.has(a) ? '' : '[NÃO EXECUTADA] ') : '[proposta] ';
+        const prefix = !executed ? '[proposta] ' : done.has(a) ? '' : failed.has(a) ? `[FALHOU: ${failed.get(a)}] ` : '[NÃO EXECUTADA] ';
         lines.push(...bullet(prefix + describe(a)));
       }
       for (const v of verification.filter((x) => x.site === site.key)) {
@@ -352,7 +370,7 @@ async function writeCleanReport(status, { completed = [], verification = [], err
       }
       lines.push('');
     }
-    if (status === 'executada' || status === 'erro') {
+    if (executed) {
       const backups = (await fs.readdir(BACKUP_DIR).catch(() => [])).filter((f) => f.startsWith(`${plan.id}-`));
       lines.push('Backups (tudo o que foi alterado ou apagado pode ser restaurado)');
       lines.push(...(backups.length ? backups.map((f) => bullet(`.monitor-data/backups/${f}`)).flat() : bullet('Nenhum (ações sem dados a guardar).')));
@@ -870,202 +888,218 @@ function sftpPool() {
   };
 }
 
-async function executeFileActions(actions, completed) {
+// Uma ação de arquivo que falha não interrompe as outras nem as de banco: o erro vai para `failures` (e daí para o
+// relatório e o alerts.jsonl) e a limpeza segue. Se o SFTP de um site não conecta, as demais ações dele falham na
+// hora, sem repetir as tentativas de conexão.
+async function executeFileActions(actions, completed, failures) {
   if (!actions.length) return;
   const pool = sftpPool();
+  const unreachable = new Map();
   try {
     for (const action of actions) {
-      const site = sites.find((candidate) => candidate.key === action.site);
-      if (!site || !isSafeRemoteRelativePath(action.path)) throw new Error('Caminho remoto inseguro recusado');
-      const sftp = await pool.get(site);
-      const remotePath = `${site.remoteRoot}/${action.path}`.replace(/\/+/g, '/');
-      if (action.type === 'ensure_uploads_htaccess') {
-        if (action.path !== UPLOADS_HTACCESS) throw new Error(`Caminho inesperado para o bloqueio de uploads: ${action.path}`);
-        const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)).toString('utf8') : null;
-        if (current !== null) {
-          // Backup do .htaccess original: .monitor-data/backups/<plano>-<site>-arquivos/wp-content/uploads/.htaccess
-          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-          await fs.mkdir(path.dirname(local), { recursive: true });
-          await fs.writeFile(local, current, 'utf8');
+      try {
+        const site = sites.find((candidate) => candidate.key === action.site);
+        if (!site || !isSafeRemoteRelativePath(action.path)) throw new Error('Caminho remoto inseguro recusado');
+        if (unreachable.has(site.key)) throw new Error(`SFTP indisponível: ${unreachable.get(site.key)}`);
+        let sftp;
+        try {
+          sftp = await pool.get(site);
+        } catch (error) {
+          unreachable.set(site.key, error.message);
+          throw error;
         }
-        const content = current === null ? UPLOADS_HTACCESS_CONTENT : `${current.replace(/\s*$/, '')}\n\n${UPLOADS_PHP_BLOCK}\n`;
-        await sftp.put(Buffer.from(content, 'utf8'), remotePath);
-        await trustWrittenFile(site, sftp, action.path, Buffer.from(content, 'utf8'));
-        completed.push(action);
-        const probe = await probeStatus(site);
-        console.log(`Bloqueio de PHP em uploads ${current === null ? 'criado' : 'acrescentado ao .htaccess existente'}: ${site.name}/${action.path} — sonda agora: HTTP ${probe ?? 'sem resposta'}${probe === 403 ? ' (bloqueado)' : ' (ATENÇÃO: ainda não bloqueia; o servidor pode ignorar .htaccess)'}`);
-        continue;
-      }
-      if (action.type === 'restore_theme_file' || action.type === 'restore_core_file') {
-        // Restaura com a cópia oficial: do tema, pelo ZIP guardado na montagem do plano; do núcleo, pelo
-        // core.svn.wordpress.org da versão instalada, aceita só se o MD5 bater com o checksum oficial.
-        const isCore = action.type === 'restore_core_file';
-        let content;
-        let source;
-        if (isCore) {
-          if (!isCorePath(action.path) || !Array.isArray(action.md5s)) throw new Error(`Caminho inesperado para restore_core_file: ${action.path}`);
-          content = await officialCoreFile(action.version, action.path, action.md5s);
-          source = `WordPress ${action.version}`;
-          if (!content) {
-            // Falha ao baixar não interrompe as outras ações: o arquivo fica para a revisão manual.
-            console.warn(`Cópia oficial de ${site.name}/${action.path} (WordPress ${action.version}) indisponível ou com MD5 diferente; nada alterado.`);
-            plan.manualReview.push({ severity: 'critical', site: site.key, message: 'Arquivo do núcleo difere do oficial e a cópia oficial não pôde ser baixada; restaure manualmente', details: { path: action.path, versao: action.version } });
+        const remotePath = `${site.remoteRoot}/${action.path}`.replace(/\/+/g, '/');
+        if (action.type === 'ensure_uploads_htaccess') {
+          if (action.path !== UPLOADS_HTACCESS) throw new Error(`Caminho inesperado para o bloqueio de uploads: ${action.path}`);
+          const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)).toString('utf8') : null;
+          if (current !== null) {
+            // Backup do .htaccess original: .monitor-data/backups/<plano>-<site>-arquivos/wp-content/uploads/.htaccess
+            const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+            await fs.mkdir(path.dirname(local), { recursive: true });
+            await fs.writeFile(local, current, 'utf8');
+          }
+          const content = current === null ? UPLOADS_HTACCESS_CONTENT : `${current.replace(/\s*$/, '')}\n\n${UPLOADS_PHP_BLOCK}\n`;
+          await sftp.put(Buffer.from(content, 'utf8'), remotePath);
+          await trustWrittenFile(site, sftp, action.path, Buffer.from(content, 'utf8'));
+          completed.push(action);
+          const probe = await probeStatus(site);
+          console.log(`Bloqueio de PHP em uploads ${current === null ? 'criado' : 'acrescentado ao .htaccess existente'}: ${site.name}/${action.path} — sonda agora: HTTP ${probe ?? 'sem resposta'}${probe === 403 ? ' (bloqueado)' : ' (ATENÇÃO: ainda não bloqueia; o servidor pode ignorar .htaccess)'}`);
+          continue;
+        }
+        if (action.type === 'restore_theme_file' || action.type === 'restore_core_file') {
+          // Restaura com a cópia oficial: do tema, pelo ZIP guardado na montagem do plano; do núcleo, pelo
+          // core.svn.wordpress.org da versão instalada, aceita só se o MD5 bater com o checksum oficial.
+          const isCore = action.type === 'restore_core_file';
+          let content;
+          let source;
+          if (isCore) {
+            if (!isCorePath(action.path) || !Array.isArray(action.md5s)) throw new Error(`Caminho inesperado para restore_core_file: ${action.path}`);
+            content = await officialCoreFile(action.version, action.path, action.md5s);
+            source = `WordPress ${action.version}`;
+            if (!content) {
+              // Falha ao baixar não interrompe as outras ações: o arquivo fica para a revisão manual.
+              console.warn(`Cópia oficial de ${site.name}/${action.path} (WordPress ${action.version}) indisponível ou com MD5 diferente; nada alterado.`);
+              plan.manualReview.push({ severity: 'critical', site: site.key, message: 'Arquivo do núcleo difere do oficial e a cópia oficial não pôde ser baixada; restaure manualmente', details: { path: action.path, versao: action.version } });
+              continue;
+            }
+          } else {
+            const prefix = `wp-content/themes/${action.theme}/`;
+            if (!action.path.startsWith(prefix) || !isThemePhp(action.path)) throw new Error(`Caminho inesperado para restore_theme_file: ${action.path}`);
+            const pkg = await officialThemePackage(action.theme, action.version, OFFICIAL_THEMES_DIR);
+            content = pkg.files?.get(action.path.slice(prefix.length));
+            source = `pacote oficial ${action.theme} ${action.version}`;
+            if (!content) throw new Error(`Pacote oficial ${action.theme} ${action.version} indisponível para ${action.path} (${pkg.reason || 'arquivo fora do pacote'})`);
+          }
+          const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)) : null;
+          if (current !== null && current.equals(content)) continue;
+          const originalMode = current === null ? null : (await sftp.stat(remotePath)).mode & 0o777;
+          if (current !== null) {
+            const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+            await fs.mkdir(path.dirname(local), { recursive: true });
+            await fs.writeFile(local, current);
+          }
+          const checkUrl = `${site.url}/`;
+          const before = await urlStatus(checkUrl);
+          if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, 0o644);
+          await sftp.put(content, remotePath);
+          const after = await urlStatus(checkUrl);
+          if (before !== null && before < 500 && (after === null || after >= 500)) {
+            if (current !== null) {
+              await sftp.put(current, remotePath);
+              await sftp.chmod(remotePath, originalMode);
+            } else {
+              await sftp.delete(remotePath, false);
+            }
+            const restored = await urlStatus(checkUrl);
+            console.warn(`ATENÇÃO: a cópia oficial de ${site.name}/${action.path} derrubou o site (HTTP ${after ?? 'sem resposta'}); o arquivo anterior foi restaurado (HTTP ${restored ?? 'sem resposta'}).`);
+            plan.manualReview.push({ severity: 'critical', site: site.key, message: `Cópia oficial do arquivo do ${isCore ? 'núcleo' : 'tema'} derrubou o site e foi revertida; confira manualmente`, details: { path: action.path, status: after } });
             continue;
           }
-        } else {
-          const prefix = `wp-content/themes/${action.theme}/`;
-          if (!action.path.startsWith(prefix) || !isThemePhp(action.path)) throw new Error(`Caminho inesperado para restore_theme_file: ${action.path}`);
-          const pkg = await officialThemePackage(action.theme, action.version, OFFICIAL_THEMES_DIR);
-          content = pkg.files?.get(action.path.slice(prefix.length));
-          source = `pacote oficial ${action.theme} ${action.version}`;
-          if (!content) throw new Error(`Pacote oficial ${action.theme} ${action.version} indisponível para ${action.path} (${pkg.reason || 'arquivo fora do pacote'})`);
-        }
-        const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)) : null;
-        if (current !== null && current.equals(content)) continue;
-        const originalMode = current === null ? null : (await sftp.stat(remotePath)).mode & 0o777;
-        if (current !== null) {
-          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-          await fs.mkdir(path.dirname(local), { recursive: true });
-          await fs.writeFile(local, current);
-        }
-        const checkUrl = `${site.url}/`;
-        const before = await urlStatus(checkUrl);
-        if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, 0o644);
-        await sftp.put(content, remotePath);
-        const after = await urlStatus(checkUrl);
-        if (before !== null && before < 500 && (after === null || after >= 500)) {
-          if (current !== null) {
-            await sftp.put(current, remotePath);
-            await sftp.chmod(remotePath, originalMode);
-          } else {
-            await sftp.delete(remotePath, false);
-          }
-          const restored = await urlStatus(checkUrl);
-          console.warn(`ATENÇÃO: a cópia oficial de ${site.name}/${action.path} derrubou o site (HTTP ${after ?? 'sem resposta'}); o arquivo anterior foi restaurado (HTTP ${restored ?? 'sem resposta'}).`);
-          plan.manualReview.push({ severity: 'critical', site: site.key, message: `Cópia oficial do arquivo do ${isCore ? 'núcleo' : 'tema'} derrubou o site e foi revertida; confira manualmente`, details: { path: action.path, status: after } });
+          if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, originalMode);
+          await trustWrittenFile(site, sftp, action.path, content);
+          completed.push(action);
+          console.log(`Restaurado do ${source}: ${site.name}/${action.path} — home HTTP ${after}`);
           continue;
         }
-        if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, originalMode);
-        await trustWrittenFile(site, sftp, action.path, content);
-        completed.push(action);
-        console.log(`Restaurado do ${source}: ${site.name}/${action.path} — home HTTP ${after}`);
-        continue;
-      }
-      if (action.type === 'make_root_htaccess_readonly') {
-        if (action.path !== ROOT_HTACCESS || !await sftp.exists(remotePath)) continue;
-        await sftp.chmod(remotePath, READ_ONLY_MODE);
-        const { mode } = await sftp.stat(remotePath);
-        if (!isReadOnly(mode)) throw new Error(`O servidor não aceitou deixar ${site.name}/${action.path} somente leitura (permissão ${formatMode(mode)})`);
-        completed.push(action);
-        console.log(`.htaccess da raiz agora somente leitura: ${site.name} (${formatMode(mode)})`);
-        continue;
-      }
-      const FILE_STANDARD_PATHS = { restore_root_htaccess: ROOT_HTACCESS, ensure_wp_content_htaccess: WP_CONTENT_HTACCESS, ensure_wp_config_constants: WP_CONFIG };
-      if (FILE_STANDARD_PATHS[action.type]) {
-        if (action.path !== FILE_STANDARD_PATHS[action.type]) throw new Error(`Caminho inesperado para ${action.type}: ${action.path}`);
-        const isRootHtaccess = action.type === 'restore_root_htaccess';
-        const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)) : null;
-        const originalMode = current === null ? null : (await sftp.stat(remotePath)).mode & 0o777;
-        // O conteúdo é recalculado a partir do arquivo de agora, não do momento do plano. O wp-config.php é lido e
-        // gravado em latin1, que preserva os bytes originais qualquer que seja a codificação do arquivo.
-        let content;
-        if (isRootHtaccess) {
-          content = Buffer.from(expectedRootHtaccess(current === null ? null : current.toString('utf8'), site.url, site.htaccessHostBlocks), 'utf8');
-          if (current !== null && current.equals(content) && isReadOnly(originalMode)) continue;
-        } else if (action.type === 'ensure_wp_content_htaccess') {
-          content = Buffer.from(WP_CONTENT_HTACCESS_CONTENT, 'utf8');
-          if (current !== null && current.equals(content)) continue;
-        } else {
-          if (current === null) { console.warn(`wp-config.php não encontrado em ${site.name}; nada alterado.`); continue; }
-          const fixed = fixWpConfig(current.toString('latin1'));
-          if (!fixed) { console.warn(`wp-config.php de ${site.name} sem ponto seguro para inserir os parâmetros; nada alterado.`); continue; }
-          if (!fixed.missing.length && !fixed.wrong.length) continue;
-          content = Buffer.from(fixed.content, 'latin1');
-        }
-        if (current !== null) {
-          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-          await fs.mkdir(path.dirname(local), { recursive: true });
-          await fs.writeFile(local, current);
-        }
-        // Se o site, que respondia, passa a dar erro 5xx ou não responder depois da gravação, o original volta na hora.
-        // wp-content/.htaccess vale para a pasta wp-content, então a conferência é em wp-content/index.php (o
-        // arquivo "silêncio é ouro" do WordPress); os demais, pela home.
-        const checkUrl = action.type === 'ensure_wp_content_htaccess' ? `${site.url}/wp-content/index.php` : `${site.url}/`;
-        const before = await urlStatus(checkUrl);
-        // Um arquivo somente leitura não aceita gravação: a escrita é liberada só durante a troca.
-        if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, 0o644);
-        await sftp.put(content, remotePath);
-        const after = await urlStatus(checkUrl);
-        if (before !== null && before < 500 && (after === null || after >= 500)) {
-          if (current !== null) {
-            await sftp.put(current, remotePath);
-            await sftp.chmod(remotePath, originalMode);
-          } else {
-            await sftp.delete(remotePath, false);
-          }
-          const restored = await urlStatus(checkUrl);
-          console.warn(`ATENÇÃO: ${site.name}/${action.path} no padrão derrubou o site (HTTP ${after ?? 'sem resposta'}); o arquivo anterior foi restaurado (HTTP ${restored ?? 'sem resposta'}).`);
-          plan.manualReview.push({ severity: 'critical', site: site.key, message: `${action.path} no padrão derrubou o site e foi revertido; confira manualmente`, details: { path: action.path, status: after } });
-          continue;
-        }
-        if (isRootHtaccess) {
+        if (action.type === 'make_root_htaccess_readonly') {
+          if (action.path !== ROOT_HTACCESS || !await sftp.exists(remotePath)) continue;
           await sftp.chmod(remotePath, READ_ONLY_MODE);
-        } else if (current !== null && isReadOnly(originalMode)) {
-          await sftp.chmod(remotePath, originalMode);
+          const { mode } = await sftp.stat(remotePath);
+          if (!isReadOnly(mode)) throw new Error(`O servidor não aceitou deixar ${site.name}/${action.path} somente leitura (permissão ${formatMode(mode)})`);
+          completed.push(action);
+          console.log(`.htaccess da raiz agora somente leitura: ${site.name} (${formatMode(mode)})`);
+          continue;
         }
-        await trustWrittenFile(site, sftp, action.path, content);
-        completed.push(action);
-        const done = {
-          restore_root_htaccess: `.htaccess da raiz ${current === null ? 'criado' : 'regravado'} com o padrão e somente leitura`,
-          ensure_wp_content_htaccess: `wp-content/.htaccess ${current === null ? 'criado' : 'regravado'} com o padrão`,
-          ensure_wp_config_constants: 'Parâmetros obrigatórios aplicados no wp-config.php',
-        }[action.type];
-        console.log(`${done}: ${site.name} — ${checkUrl.endsWith('/') ? 'home' : 'wp-content/index.php'} HTTP ${after}`);
-        continue;
-      }
-      if (action.type === 'delete_directory') {
-        if (!REMOVABLE_DIRECTORY.test(action.path)) throw new Error(`Pasta fora de wp-content/plugins|themes recusada: ${action.path}`);
-        if (await sftp.exists(remotePath) !== 'd') continue;
-        // Backup da pasta inteira, conferido arquivo a arquivo pela contagem, antes de apagar.
-        const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-        // Plugin da lista proibida (MALICIOUS_PLUGIN) sai sempre: o antivírus da máquina costuma pôr em quarentena os
-        // webshells plantados nele assim que são baixados (visto no wp-file-manager do vilavet em 10/12/2026), e
-        // aí o backup nunca fica completo. Os arquivos que faltam vão para o log e para a revisão manual.
-        const forced = MALICIOUS_PLUGIN.test(pluginSlugOf(action.path) ?? '');
-        const remoteList = await listRemoteFiles(sftp, remotePath);
-        await fs.mkdir(local, { recursive: true });
-        try {
-          await sftp.downloadDir(remotePath, local);
-        } catch (error) {
-          if (!forced) throw error;
-          console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
+        const FILE_STANDARD_PATHS = { restore_root_htaccess: ROOT_HTACCESS, ensure_wp_content_htaccess: WP_CONTENT_HTACCESS, ensure_wp_config_constants: WP_CONFIG };
+        if (FILE_STANDARD_PATHS[action.type]) {
+          if (action.path !== FILE_STANDARD_PATHS[action.type]) throw new Error(`Caminho inesperado para ${action.type}: ${action.path}`);
+          const isRootHtaccess = action.type === 'restore_root_htaccess';
+          const current = (await sftp.exists(remotePath)) ? normalizeBuffer(await sftp.get(remotePath)) : null;
+          const originalMode = current === null ? null : (await sftp.stat(remotePath)).mode & 0o777;
+          // O conteúdo é recalculado a partir do arquivo de agora, não do momento do plano. O wp-config.php é lido e
+          // gravado em latin1, que preserva os bytes originais qualquer que seja a codificação do arquivo.
+          let content;
+          if (isRootHtaccess) {
+            content = Buffer.from(expectedRootHtaccess(current === null ? null : current.toString('utf8'), site.url, site.htaccessHostBlocks), 'utf8');
+            if (current !== null && current.equals(content) && isReadOnly(originalMode)) continue;
+          } else if (action.type === 'ensure_wp_content_htaccess') {
+            content = Buffer.from(WP_CONTENT_HTACCESS_CONTENT, 'utf8');
+            if (current !== null && current.equals(content)) continue;
+          } else {
+            if (current === null) { console.warn(`wp-config.php não encontrado em ${site.name}; nada alterado.`); continue; }
+            const fixed = fixWpConfig(current.toString('latin1'));
+            if (!fixed) { console.warn(`wp-config.php de ${site.name} sem ponto seguro para inserir os parâmetros; nada alterado.`); continue; }
+            if (!fixed.missing.length && !fixed.wrong.length) continue;
+            content = Buffer.from(fixed.content, 'latin1');
+          }
+          if (current !== null) {
+            const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+            await fs.mkdir(path.dirname(local), { recursive: true });
+            await fs.writeFile(local, current);
+          }
+          // Se o site, que respondia, passa a dar erro 5xx ou não responder depois da gravação, o original volta na hora.
+          // wp-content/.htaccess vale para a pasta wp-content, então a conferência é em wp-content/index.php (o
+          // arquivo "silêncio é ouro" do WordPress); os demais, pela home.
+          const checkUrl = action.type === 'ensure_wp_content_htaccess' ? `${site.url}/wp-content/index.php` : `${site.url}/`;
+          const before = await urlStatus(checkUrl);
+          // Um arquivo somente leitura não aceita gravação: a escrita é liberada só durante a troca.
+          if (current !== null && isReadOnly(originalMode)) await sftp.chmod(remotePath, 0o644);
+          await sftp.put(content, remotePath);
+          const after = await urlStatus(checkUrl);
+          if (before !== null && before < 500 && (after === null || after >= 500)) {
+            if (current !== null) {
+              await sftp.put(current, remotePath);
+              await sftp.chmod(remotePath, originalMode);
+            } else {
+              await sftp.delete(remotePath, false);
+            }
+            const restored = await urlStatus(checkUrl);
+            console.warn(`ATENÇÃO: ${site.name}/${action.path} no padrão derrubou o site (HTTP ${after ?? 'sem resposta'}); o arquivo anterior foi restaurado (HTTP ${restored ?? 'sem resposta'}).`);
+            plan.manualReview.push({ severity: 'critical', site: site.key, message: `${action.path} no padrão derrubou o site e foi revertido; confira manualmente`, details: { path: action.path, status: after } });
+            continue;
+          }
+          if (isRootHtaccess) {
+            await sftp.chmod(remotePath, READ_ONLY_MODE);
+          } else if (current !== null && isReadOnly(originalMode)) {
+            await sftp.chmod(remotePath, originalMode);
+          }
+          await trustWrittenFile(site, sftp, action.path, content);
+          completed.push(action);
+          const done = {
+            restore_root_htaccess: `.htaccess da raiz ${current === null ? 'criado' : 'regravado'} com o padrão e somente leitura`,
+            ensure_wp_content_htaccess: `wp-content/.htaccess ${current === null ? 'criado' : 'regravado'} com o padrão`,
+            ensure_wp_config_constants: 'Parâmetros obrigatórios aplicados no wp-config.php',
+          }[action.type];
+          console.log(`${done}: ${site.name} — ${checkUrl.endsWith('/') ? 'home' : 'wp-content/index.php'} HTTP ${after}`);
+          continue;
         }
-        const localSet = new Set(await listLocalFiles(local));
-        const missing = remoteList.filter((rel) => !localSet.has(rel));
-        if (missing.length && !forced) {
-          throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
+        if (action.type === 'delete_directory') {
+          if (!REMOVABLE_DIRECTORY.test(action.path)) throw new Error(`Pasta fora de wp-content/plugins|themes recusada: ${action.path}`);
+          if (await sftp.exists(remotePath) !== 'd') continue;
+          // Backup da pasta inteira, conferido arquivo a arquivo pela contagem, antes de apagar.
+          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+          // Plugin da lista proibida (MALICIOUS_PLUGIN) sai sempre: o antivírus da máquina costuma pôr em quarentena os
+          // webshells plantados nele assim que são baixados (visto no wp-file-manager do vilavet em 10/12/2026), e
+          // aí o backup nunca fica completo. Os arquivos que faltam vão para o log e para a revisão manual.
+          const forced = MALICIOUS_PLUGIN.test(pluginSlugOf(action.path) ?? '');
+          const remoteList = await listRemoteFiles(sftp, remotePath);
+          await fs.mkdir(local, { recursive: true });
+          try {
+            await sftp.downloadDir(remotePath, local);
+          } catch (error) {
+            if (!forced) throw error;
+            console.warn(`Aviso: download de ${site.name}/${action.path} terminou com erro (${error.message}); conferindo o que veio.`);
+          }
+          const localSet = new Set(await listLocalFiles(local));
+          const missing = remoteList.filter((rel) => !localSet.has(rel));
+          if (missing.length && !forced) {
+            throw new Error(`Backup incompleto de ${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivos); a pasta não foi apagada`);
+          }
+          if (missing.length) {
+            console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
+            plan.manualReview.push({
+              severity: 'high', site: site.key,
+              message: `${action.path} apagado (plugin proibido) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
+              details: { path: action.path, missing },
+            });
+          }
+          await sftp.rmdir(remotePath, true);
+          completed.push(action);
+          console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
+          continue;
         }
-        if (missing.length) {
-          console.warn(`ATENÇÃO: ${missing.length} arquivo(s) de ${site.name}/${action.path} ficaram fora do backup (provável quarentena do antivírus): ${missing.join(', ')}`);
-          plan.manualReview.push({
-            severity: 'high', site: site.key,
-            message: `${action.path} apagado (plugin proibido) com ${missing.length} arquivo(s) fora do backup, provavelmente retidos pelo antivírus como malware`,
-            details: { path: action.path, missing },
-          });
+        if (await sftp.exists(remotePath)) {
+          // Backup do arquivo antes de apagar: .monitor-data/backups/<plano>-<site>-arquivos/<caminho>.
+          const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
+          await fs.mkdir(path.dirname(local), { recursive: true });
+          await fs.writeFile(local, normalizeBuffer(await sftp.get(remotePath)));
+          await sftp.delete(remotePath, false);
+          completed.push(action);
+          console.log(`Removido: ${site.name}/${action.path}`);
         }
-        await sftp.rmdir(remotePath, true);
-        completed.push(action);
-        console.log(`Pasta removida: ${site.name}/${action.path} (${remoteList.length - missing.length} de ${remoteList.length} arquivo(s) no backup)`);
-        continue;
-      }
-      if (await sftp.exists(remotePath)) {
-        // Backup do arquivo antes de apagar: .monitor-data/backups/<plano>-<site>-arquivos/<caminho>.
-        const local = path.join(BACKUP_DIR, `${plan.id}-${site.key}-arquivos`, ...action.path.split('/'));
-        await fs.mkdir(path.dirname(local), { recursive: true });
-        await fs.writeFile(local, normalizeBuffer(await sftp.get(remotePath)));
-        await sftp.delete(remotePath, false);
-        completed.push(action);
-        console.log(`Removido: ${site.name}/${action.path}`);
+      } catch (error) {
+        failures.push({ action, error: error.message });
+        console.error(`FALHA: ${action.site}/${action.path} (${action.type}): ${error.message}. A limpeza continua.`);
       }
     }
   } finally {
