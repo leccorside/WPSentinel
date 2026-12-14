@@ -463,6 +463,8 @@ apagado. Itens já marcados como revisados ficam de fora. O botão **Marcar todo
 de uma vez todos os itens pendentes do plano (pede um segundo clique para confirmar) e não apaga nada no site. Serve,
 por exemplo, depois de reinstalar um site limpo, quando a revisão se enche de "Novo arquivo monitorado".
 
+**Plano sem ações.** Quando o plano não tem nada a alterar, o botão principal vira **Encerrar alertas resolvidos**. Ele não mexe no site: encerra os alertas pendentes (altos e críticos) de cada site em que a última varredura confirmou que o problema sumiu. Para isso, a varredura precisa ter terminado depois desses alertas, não pode tê-los repetido (os marcados como revisados não contam) e não pode sobrar item do site na revisão manual sem marcar como revisado. Os sites que não passam continuam pendentes, e o motivo aparece no terminal, no relatório e embaixo do botão.
+
 **O que é apagado do site não é copiado para o computador.** O conteúdo é malware, e o antivírus da máquina acusaria
 e poria a cópia em quarentena. Isso vale para os arquivos e pastas apagados pela limpeza, pela exclusão manual e
 pelo "Excluir todos", e para o original infectado trocado pela cópia oficial do núcleo ou do tema. No lugar da cópia

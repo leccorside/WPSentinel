@@ -168,6 +168,8 @@ async function runCycle() {
 
   // Cada site é verificado de forma isolada (ver o laço abaixo).
   const scanSite = async (site) => {
+    // Início da varredura do site: a limpeza sem ações usa para saber quais alertas esta varredura repetiu (src/clean.mjs).
+    const scanStartedAt = new Date().toISOString();
     const previous = state.sites?.[site.key] || { files: {}, users: [] };
     const forceFullHash = FORCE_FULL_HASH || !state.sites?.[site.key] || cycle % FULL_HASH_EVERY === 0;
     console.log(`\n${site.name}: inventariando arquivos${forceFullHash ? ' (hash completo)' : ''}...`);
@@ -403,6 +405,7 @@ async function runCycle() {
       database: dbResult.snapshot || previous.database || null,
       unreadable: inventory.unreadable,
       lastHttp: http.summary,
+      scanStartedAt,
       scannedAt: new Date().toISOString(),
     };
 

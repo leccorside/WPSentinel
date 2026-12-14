@@ -21,6 +21,7 @@ import { KIT_HTACCESS_MAX_BYTES, MANAGED_HTACCESS, coreDirsFrom, isInside, isKit
 import { appendAlertEvents } from './alert-log.mjs';
 import { compareCore, coreChecksums, isCoreAreaPhp, isCorePath, listCoreFiles, mapLimit as coreMapLimit, md5 as coreMd5, officialCoreFile, readCoreVersion } from './core.mjs';import { appendSection, bullet, dateBR, timeBR } from './report.mjs';
 import { RESOLVING_EVENTS, lastCleanupFinder, selectSites, siteArg } from './scope.mjs';
+import { makeItemKey } from './review-key.mjs';
 import {
   READ_ONLY_MODE, ROOT_HTACCESS, WP_CONFIG, WP_CONTENT_HTACCESS, WP_CONTENT_HTACCESS_CONTENT,
   checkRootHtaccess, checkWpConfig, checkWpContentHtaccess, expectedRootHtaccess, fixWpConfig, formatMode, isReadOnly, loadHtaccessTemplate,
@@ -32,6 +33,8 @@ const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const BASELINE_FILE = path.join(DATA_DIR, 'trusted-baseline.json');
 const ALERT_FILE = path.join(DATA_DIR, 'alerts.jsonl');
 const PLAN_FILE = path.join(DATA_DIR, 'last-cleanup-plan.json');
+// Itens de revisão manual que o operador marcou como revisados no painel (chave em src/review-key.mjs).
+const REVIEWED_FILE = path.join(DATA_DIR, 'reviewed-items.json');
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const OFFICIAL_THEMES_DIR = path.join(DATA_DIR, 'official-themes');
 const CORE_CHECKSUMS_DIR = path.join(DATA_DIR, 'core-checksums');
@@ -152,6 +155,8 @@ const ignoredInPlanMessages = new Set([
   'PHP malicioso no núcleo do WordPress',
   // Pastas e .htaccess do kit: conferidos ao vivo na montagem do plano (src/kit-dirs.mjs).
   'Pastas com o .htaccess do kit de malware',
+  // Falha de uma limpeza anterior: as ações dela são refeitas ao vivo neste plano se o problema continuar.
+  'Limpeza: ação de arquivo falhou (as demais seguiram)',
 ]);
 
 for (const alert of pendingAlerts) {
@@ -275,13 +280,30 @@ plan.manualReview = [...new Map(plan.manualReview.map((item) => [reviewKey(item)
 plan.fileActions = uniqueActions(plan.fileActions);
 plan.databaseActions = uniqueActions(plan.databaseActions);
 plan.id = crypto.createHash('sha256').update(JSON.stringify(plan)).digest('hex').slice(0, 10).toUpperCase();
+const actionCount = plan.fileActions.length + plan.databaseActions.length;
+// Plano sem ações: prévia de quais sites teriam os alertas encerrados ao executar (o painel mostra o botão).
+const closing = actionCount ? null : await sitesConfirmedByScan();
+if (closing) plan.closeWithoutActions = { sites: closing.resolved, kept: closing.kept.map(({ site, motivo }) => ({ site, motivo })) };
 await writeFileAtomic(PLAN_FILE, `${JSON.stringify(plan, null, 2)}\n`);
 
 printPlan(plan);
-const actionCount = plan.fileActions.length + plan.databaseActions.length;
 if (!actionCount) {
-  console.log('\nNenhuma ação automática segura está pendente. Nada foi alterado.');
-  if (!PLAN_ONLY) await writeCleanReport('nada-pendente');
+  console.log('\nNenhuma ação automática segura está pendente. Nada foi alterado no site.');
+  for (const { site, motivo } of closing.kept) console.log(`Alertas de ${site} continuam pendentes: ${motivo}`);
+  if (PLAN_ONLY) {
+    if (closing.resolved.length) console.log(`Ao executar, os alertas pendentes de ${closing.resolved.join(', ')} serão encerrados (a varredura confirmou que sumiram).`);
+  } else {
+    // Sem nada a alterar no site, os alertas dos sites que a última varredura confirmou limpos são encerrados com o
+    // mesmo evento da limpeza (src/scope.mjs). Os demais seguem pendentes, com o motivo no terminal e no relatório.
+    if (closing.resolved.length) {
+      await appendAlertEvents(ALERT_FILE, [{
+        timestamp: new Date().toISOString(), severity: 'info', site: 'monitor', message: 'cleanup_completed',
+        details: { planId: plan.id, sites: closing.resolved, completed: [], semAcoes: true, alertasEncerrados: closing.counts },
+      }]);
+      console.log(`Alertas pendentes encerrados (a varredura confirmou que sumiram): ${closing.resolved.map((key) => `${key} (${closing.counts[key]})`).join(', ')}.`);
+    }
+    await writeCleanReport('nada-pendente', { closing });
+  }
   process.exit(0);
 }
 
@@ -334,8 +356,44 @@ if (failures.length) {
   console.log(`\nLimpeza ${plan.id} concluída: ${completed.length} ação(ões). Execute a varredura novamente para validar.`);
 }
 
+// Plano sem ações: um site tem os alertas pendentes (alto e crítico) encerrados quando a última varredura confirma
+// que o problema sumiu:
+// - ela terminou depois de todos os alertas pendentes (alerta mais novo, como a falha de uma limpeza, pede outra);
+// - ela não repetiu nenhum deles (os que continuam valendo são emitidos de novo a cada varredura), salvo os que o
+//   operador marcou como revisados;
+// - não sobra item do site na revisão manual sem estar marcado como revisado.
+// Varreduras anteriores a 14/12/2026 não gravavam scanStartedAt: nesse caso é preciso varrer o site de novo.
+async function sitesConfirmedByScan() {
+  // Dentro da função: constante de topo declarada aqui embaixo ainda não existiria quando o fluxo principal a chama.
+  const STILL_BLOCKING = new Set(['Falha ao verificar o site', 'Falha geral da varredura', 'Temas não analisados']);
+  const reviewed = (await readJson(REVIEWED_FILE, {})) || {};
+  const isReviewed = (item) => Boolean(reviewed[makeItemKey(item)]);
+  const result = { resolved: [], kept: [], counts: {} };
+  for (const site of sites) {
+    const pending = pendingAlerts.filter((a) => a.site === site.key && (a.severity === 'critical' || a.severity === 'high'));
+    if (!pending.length) continue;
+    const keep = (motivo) => result.kept.push({ site: site.key, motivo });
+    const scan = state.sites?.[site.key];
+    const started = Date.parse(scan?.scanStartedAt || '');
+    const finished = Date.parse(scan?.scannedAt || '');
+    if (!started || !finished) { keep('rode a varredura do site antes (a última não registrou o horário de início)'); continue; }
+    const afterScan = pending.filter((a) => Date.parse(a.timestamp) > finished);
+    if (afterScan.length) { keep(`${afterScan.length} alerta(s) depois da última varredura (${[...new Set(afterScan.map((a) => a.message))].slice(0, 3).join('; ')}); rode a varredura do site`); continue; }
+    // Alertas que o plano confere ao vivo ou ignora (ignoredInPlanMessages) não indicam problema que continua: se
+    // continuasse, o plano teria uma ação. Exceções: falha de varredura e temas não analisados.
+    const repeated = pending.filter((a) => Date.parse(a.timestamp) >= started && !isReviewed(a)
+      && (!ignoredInPlanMessages.has(a.message) || STILL_BLOCKING.has(a.message)));
+    if (repeated.length) { keep(`a última varredura repetiu ${repeated.length} alerta(s): ${[...new Set(repeated.map((a) => a.message))].slice(0, 4).join('; ')}`); continue; }
+    const review = plan.manualReview.filter((item) => item.site === site.key && !isReviewed(item));
+    if (review.length) { keep(`${review.length} item(ns) na revisão manual sem marcar como revisado`); continue; }
+    result.resolved.push(site.key);
+    result.counts[site.key] = pending.length;
+  }
+  return result;
+}
+
 // Seção do relatório diário (reports/REPORT-DD.MM.AA.txt) para esta execução da limpeza.
-async function writeCleanReport(status, { completed = [], failures = [], verification = [], error = null } = {}) {
+async function writeCleanReport(status, { completed = [], failures = [], verification = [], error = null, closing = null } = {}) {
   try {
     const labels = {
       delete_file: 'Arquivo removido', delete_directory: 'Pasta removida', ensure_uploads_htaccess: 'Bloqueio de PHP em uploads aplicado',
@@ -361,7 +419,7 @@ async function writeCleanReport(status, { completed = [], failures = [], verific
     };
     const allActions = [...plan.fileActions, ...plan.databaseActions];
     const statusText = {
-      'nada-pendente': 'NENHUMA AÇÃO NECESSÁRIA — nada foi alterado.',
+      'nada-pendente': `NENHUMA AÇÃO NECESSÁRIA — nada foi alterado no site.${closing?.resolved.length ? ` Alertas pendentes encerrados (a varredura confirmou que sumiram): ${closing.resolved.map((key) => `${key} (${closing.counts[key]})`).join(', ')}.` : ''}`,
       cancelada: `CANCELADA — confirmação incorreta; nada foi alterado (${allActions.length} ação(ões) propostas).`,
       executada: `EXECUTADA — ${completed.length} de ${allActions.length} ação(ões) concluídas.`,
       'executada-com-falhas': `EXECUTADA COM FALHAS — ${completed.length} de ${allActions.length} ação(ões) concluídas; ${failures.length} falharam (marcadas com [FALHOU] abaixo) e as demais seguiram.`,
@@ -382,6 +440,9 @@ async function writeCleanReport(status, { completed = [], failures = [], verific
       const review = plan.manualReview.filter((m) => m.site === site.key);
       lines.push(`${site.name.toUpperCase()} — ${site.url}`, '');
       if (!proposed.length) lines.push(...bullet('Nenhuma ação automática necessária.'));
+      const kept = closing?.kept.find((k) => k.site === site.key);
+      if (kept) lines.push(...bullet(`Alertas continuam pendentes: ${kept.motivo}.`));
+      if (closing?.resolved.includes(site.key)) lines.push(...bullet(`${closing.counts[site.key]} alerta(s) pendente(s) encerrado(s): a última varredura confirmou que sumiram.`));
       for (const a of proposed) {
         const prefix = !executed ? '[proposta] ' : done.has(a) ? '' : failed.has(a) ? `[FALHOU: ${failed.get(a)}] ` : '[NÃO EXECUTADA] ';
         lines.push(...bullet(prefix + describe(a)));

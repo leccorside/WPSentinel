@@ -499,20 +499,44 @@ export function CleanupView({
 
           {/* Action Group Buttons */}
           <div className="flex flex-col sm:flex-row xl:flex-col gap-3 items-stretch xl:items-end justify-center shrink-0">
-            {/* Botão Executar Plano */}
-            <button
-              type="button"
-              onClick={onExecuteClean}
-              disabled={isExecuting || !plan || totalActions === 0}
-              className={`flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-headline font-bold text-sm transition-all cursor-pointer ${
-                !isExecuting && plan && totalActions > 0
-                  ? 'bg-amber-500 hover:bg-amber-400 text-amber-950 shadow-[0_0_20px_rgba(245,158,11,0.4)] active:scale-[0.99]'
-                  : 'bg-surface-container-high text-outline cursor-not-allowed opacity-50'
-              }`}
-            >
-              <span className="material-symbols-outlined text-lg">cleaning_services</span>
-              <span>Executar Plano de Limpeza</span>
-            </button>
+            {/* Botão Executar Plano. Sem ações, a mesma execução só encerra os alertas dos sites que a última varredura
+                confirmou limpos (src/clean.mjs, sitesConfirmedByScan); nada muda no site. */}
+            {plan && totalActions === 0 ? (
+              <div className="flex flex-col gap-1.5 items-stretch xl:items-end max-w-xs">
+                <button
+                  type="button"
+                  onClick={onExecuteClean}
+                  disabled={isExecuting}
+                  title="Não altera nada no site. Encerra os alertas pendentes dos sites que a última varredura confirmou que sumiram."
+                  className="flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-headline font-bold text-sm transition-all cursor-pointer bg-secondary text-black hover:brightness-110 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <span className="material-symbols-outlined text-lg">task_alt</span>
+                  <span>Encerrar alertas resolvidos</span>
+                </button>
+                {plan.closeWithoutActions && (
+                  <span className="font-mono text-[11px] text-on-surface-variant xl:text-right">
+                    {plan.closeWithoutActions.sites?.length
+                      ? `Encerra: ${plan.closeWithoutActions.sites.join(', ')}.`
+                      : 'Nenhum site confirmado pela varredura ainda.'}
+                    {(plan.closeWithoutActions.kept || []).map((k) => ` ${k.site}: ${k.motivo}.`).join('')}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={onExecuteClean}
+                disabled={isExecuting || !plan || totalActions === 0}
+                className={`flex items-center justify-center gap-2 px-6 py-3 rounded-lg font-headline font-bold text-sm transition-all cursor-pointer ${
+                  !isExecuting && plan && totalActions > 0
+                    ? 'bg-amber-500 hover:bg-amber-400 text-amber-950 shadow-[0_0_20px_rgba(245,158,11,0.4)] active:scale-[0.99]'
+                    : 'bg-surface-container-high text-outline cursor-not-allowed opacity-50'
+                }`}
+              >
+                <span className="material-symbols-outlined text-lg">cleaning_services</span>
+                <span>Executar Plano de Limpeza</span>
+              </button>
+            )}
 
             {/* Botão Gerar Novo Plano */}
             <button
