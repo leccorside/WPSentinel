@@ -1359,7 +1359,11 @@ async function recordRemoved(site, entries) {
   await writeFileAtomic(file, `${JSON.stringify(current, null, 1)}\n`);
 }
 
-const sha256 = (buffer) => crypto.createHash('sha256').update(buffer).digest('hex');
+// Declaração de função (içada): o fluxo principal roda em top-level await, antes desta linha. Como `const` dava
+// "Cannot access 'sha256' before initialization" na limpeza de 14/12/2026 (rezendenetto).
+function sha256(buffer) {
+  return crypto.createHash('sha256').update(buffer).digest('hex');
+}
 
 async function writeBackup(site, kind, data) {
   await fs.mkdir(BACKUP_DIR, { recursive: true });
